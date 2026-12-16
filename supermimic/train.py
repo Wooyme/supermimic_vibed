@@ -44,6 +44,8 @@ parser.add_argument("--motion_dir", type=str, default=os.path.join(REPO, "data",
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
+parser.add_argument("--init_from", type=str, default=None,
+                    help="warm-start wm/pi/critic weights from a checkpoint (Stage-2 fine-tune; resets iteration/optimizers)")
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 parser.add_argument("--optimizer", type=str, default="adam", choices=["adam", "muon"],
                     help="muon: Muon on hidden Linear weights, Adam on the rest")
@@ -65,10 +67,42 @@ parser.add_argument("--z_unif_weight", type=float, default=0.0,
                     help="weight for Wang-Isola spherical uniformity loss on policy latent")
 parser.add_argument("--z_hold_choices", type=str, default="1",
                     help="comma-separated positive ZOH latent hold intervals, e.g. '1', '1,4', '1,2,4', '4'")
+# ---------------- Route 1: Latent Mixup + Differentiable AMP ----------------
+parser.add_argument("--mix_frac", type=float, default=0.0,
+                    help="fraction of imagined policy batch used for SLERP/prior latent mixup (e.g. 0.30)")
+parser.add_argument("--mix_mode_probs", type=str, default="0.4,0.4,0.2",
+                    help="comma-separated weights for (slerp_blend, slerp_transition, prior_random)")
+parser.add_argument("--sim_mix_frac", type=float, default=0.0,
+                    help="fraction of real simulator envs executing SLERP/transition/prior rollouts (e.g. 0.10)")
+parser.add_argument("--amp_weight", type=float, default=1.0,
+                    help="AMP style reward weight on latent-mixup imagined rollouts")
+parser.add_argument("--track_amp_weight", type=float, default=0.0,
+                    help="optional AMP style reward weight on tracking imagined rollouts")
+parser.add_argument("--mix_alive_weight", type=float, default=0.5,
+                    help="positive survival bonus weight on latent-mixup imagined rollouts")
+parser.add_argument("--mix_semantic_mode", choices=["none", "blend", "soft_either"], default="blend",
+                    help="anti-collapse semantic guidance mode on SLERP mixup rollouts")
+parser.add_argument("--mix_semantic_weight", type=float, default=0.5,
+                    help="weight of semantic guidance reward on SLERP mixup rollouts")
+parser.add_argument("--mix_min_height", type=float, default=0.10,
+                    help="reference-free physical safety floor height (m) for mixup rollouts")
+parser.add_argument("--mix_grad_to_enc", action="store_true",
+                    help="allow mixup BPTT gradients to flow into pi.enc (default False: detach z_mix, update decoder only)")
+parser.add_argument("--no_mix_critic", action="store_true",
+                    help="disable reference-free MixCritic bootstrap on latent-mixup rollouts")
+parser.add_argument("--amp_lr", type=float, default=1e-4, help="learning rate for AMP discriminator")
+parser.add_argument("--amp_batch", type=int, default=4096, help="batch size per AMP discriminator update")
+parser.add_argument("--amp_steps", type=int, default=2, help="AMP discriminator gradient steps per iteration")
+parser.add_argument("--amp_gp_weight", type=float, default=5.0, help="R1 gradient penalty weight for AMP discriminator")
+parser.add_argument("--amp_logit_reg", type=float, default=0.01, help="last-layer L2 weight reg for AMP discriminator")
+parser.add_argument("--amp_warmup_iters", type=int, default=500,
+                    help="iterations to train AMP discriminator before enabling AMP/mixup gradients on policy")
 add_launcher_args(parser)
 args = parser.parse_args()
 if args.decoupled_goal:
     args.heading_invariant_reward = True
+if args.resume and args.init_from:
+    raise ValueError("Cannot combine --resume and --init_from")
 if args.z_noise_cos < 0.0 or args.z_noise_cos > 2.0:
     raise ValueError(f"--z_noise_cos must be in [0, 2], got {args.z_noise_cos}")
 if args.z_noise_cos > 0.0 and args.latent_mode != "sphere":
@@ -77,6 +111,17 @@ if args.z_unif_weight < 0.0:
     raise ValueError(f"--z_unif_weight must be >= 0, got {args.z_unif_weight}")
 if args.z_unif_weight > 0.0 and args.latent_mode != "sphere":
     raise ValueError("--z_unif_weight > 0 requires --latent_mode sphere")
+if not (0.0 <= args.mix_frac < 1.0):
+    raise ValueError(f"--mix_frac must be in [0, 1), got {args.mix_frac}")
+if not (0.0 <= args.sim_mix_frac < 1.0):
+    raise ValueError(f"--sim_mix_frac must be in [0, 1), got {args.sim_mix_frac}")
+if (args.mix_frac > 0.0 or args.sim_mix_frac > 0.0) and (args.latent_mode != "sphere" or not args.decoupled_goal):
+    raise ValueError("--mix_frac > 0 and --sim_mix_frac > 0 require --latent_mode sphere --decoupled_goal")
+_raw_mix_probs = [float(tok.strip()) for tok in args.mix_mode_probs.split(",") if tok.strip()]
+if len(_raw_mix_probs) != 3 or any(p < 0.0 for p in _raw_mix_probs) or sum(_raw_mix_probs) <= 0.0:
+    raise ValueError(f"Invalid --mix_mode_probs: {args.mix_mode_probs!r}; expected 3 non-negative floats")
+_mix_prob_sum = sum(_raw_mix_probs)
+mix_mode_probs = tuple(p / _mix_prob_sum for p in _raw_mix_probs)
 
 import torch
 import torch.nn as nn
@@ -84,16 +129,31 @@ import torch.nn as nn
 from supermimic.buffer import ReplayBuffer
 from supermimic.env import TrackingSim, make_sim
 from supermimic.kinematics import G1Kinematics
-from supermimic.mdp import MAX_STEP_REWARD, MDP, OBS_DIM, critic_in_dim, normalize_xi, unflatten_state
-from supermimic.motion import ACTOR_GOAL_DIM, WM_GOAL_DIM, MotionLib
+from supermimic.mdp import (
+    AMP_TRANS_DIM,
+    MAX_STEP_REWARD,
+    MDP,
+    NUM_J,
+    OBS_DIM,
+    amp_transition_features,
+    critic_in_dim,
+    mix_critic_in_dim,
+    normalize_xi,
+    unflatten_state,
+)
+from supermimic.motion import ACTOR_GOAL_DIM, CONTROL_DT, WM_GOAL_DIM, MotionLib
 import supermimic.networks as networks
 from supermimic.networks import (
+    AMPDiscriminator,
     Critic,
+    MixCritic,
     Policy,
     WorldModel,
     parse_z_hold_choices,
     perturb_sphere_geodesic,
+    sample_sphere_prior,
     sample_zoh_refresh_mask,
+    sphere_slerp,
     spherical_uniformity_loss,
     z_noise_cos_at,
 )
@@ -109,6 +169,12 @@ from supermimic.robot import (
 z_hold_choices = parse_z_hold_choices(args.z_hold_choices)
 _use_zoh = z_hold_choices != (1,)
 _use_z_noise = args.latent_mode == "sphere" and args.z_noise_cos > 0.0
+_use_mix = args.mix_frac > 0.0
+_use_amp = _use_mix or args.track_amp_weight > 0.0
+_use_mix_critic = _use_mix and (not args.no_critic) and (not args.no_mix_critic)
+_log_mix_cols = _use_amp or args.sim_mix_frac > 0.0
+B_mix = min(args.pi_batch - 1, max(1, int(round(args.pi_batch * args.mix_frac)))) if _use_mix else 0
+B_track = args.pi_batch - B_mix
 num_passive = len(passive_joint_names(args.robot))
 state_dim = robot_state_dim(args.robot)
 xi_dim = robot_xi_dim(args.robot)
@@ -147,10 +213,13 @@ mdp = MDP(
 Hh, HZ = args.hist, args.horizon
 CRITIC_IN = critic_in_dim(num_passive=num_passive, xi_dim=xi_dim, wm_goal_dim=WM_GOAL_DIM)
 V_MAX = MAX_STEP_REWARD / (1 - args.gamma)
+V_MIX_MAX = (args.amp_weight + args.mix_alive_weight + args.mix_semantic_weight) * CONTROL_DT / (1 - args.gamma)
 
 wm = WorldModel(heading_mode=args.heading_mode, num_passive=num_passive, xi_dim=xi_dim).to(dev)
 pi = Policy(OBS_DIM, ACTOR_GOAL_DIM, hist=Hh, z_dim=args.z_dim, latent_mode=args.latent_mode).to(dev)
 critic = Critic(CRITIC_IN).to(dev)
+amp_disc = AMPDiscriminator(AMP_TRANS_DIM).to(dev) if _use_amp else None
+mix_critic = MixCritic(mix_critic_in_dim(num_passive=num_passive, xi_dim=xi_dim, z_dim=args.z_dim)).to(dev) if _use_mix_critic else None
 
 
 def build_optimizers(module: nn.Module, betas=(0.9, 0.999)) -> list[torch.optim.Optimizer]:
@@ -181,25 +250,54 @@ def opt_step(opts, loss, params, max_norm, clip_value=0.0):
 opt_wm = build_optimizers(wm)
 opt_pi = build_optimizers(pi, betas=(0.9, 0.95))
 opt_v = build_optimizers(critic)
+opt_amp = [torch.optim.Adam(amp_disc.parameters(), lr=args.amp_lr, betas=(0.9, 0.999))] if amp_disc is not None else []
+opt_mix_v = build_optimizers(mix_critic) if mix_critic is not None else []
+
+
+def _check_ckpt_compat(ck_a: dict, label: str):
+    if ck_a.get("robot", "g1") != args.robot:
+        raise ValueError(f"{label} checkpoint robot mismatch")
+    if int(ck_a.get("num_passive_joints", 0)) != num_passive or int(ck_a.get("xi_dim", 33)) != xi_dim:
+        raise ValueError(f"{label} checkpoint state/xi dimension mismatch")
+    if head_flex_manifest_sha256 is not None and ck_a.get("head_flex_manifest_sha256") != head_flex_manifest_sha256:
+        raise ValueError(f"{label} checkpoint head_flex_manifest_sha256 mismatch")
+    if ck_a.get("z_dim", 32) != args.z_dim or ck_a.get("latent_mode", "tanh") != args.latent_mode:
+        raise ValueError(f"{label} checkpoint latent architecture mismatch")
+    if ck_a.get("heading_mode", "pelvis_x") != args.heading_mode or bool(ck_a.get("decoupled_goal", False)) != args.decoupled_goal:
+        raise ValueError(f"{label} checkpoint heading_mode/decoupled_goal mismatch")
+
+
 start_it, wall_offset, sim_steps = 0, 0.0, 0
 if args.resume:
     ck = torch.load(args.resume, map_location=dev)
-    ck_a = ck["args"]
-    if ck_a.get("robot", "g1") != args.robot:
-        raise ValueError("Resume checkpoint robot mismatch")
-    if int(ck_a.get("num_passive_joints", 0)) != num_passive or int(ck_a.get("xi_dim", 33)) != xi_dim:
-        raise ValueError("Resume checkpoint state/xi dimension mismatch")
-    if head_flex_manifest_sha256 is not None and ck_a.get("head_flex_manifest_sha256") != head_flex_manifest_sha256:
-        raise ValueError("Resume checkpoint head_flex_manifest_sha256 mismatch")
-    if ck_a.get("z_dim", 32) != args.z_dim or ck_a.get("latent_mode", "tanh") != args.latent_mode:
-        raise ValueError("Resume checkpoint latent architecture mismatch")
-    if ck_a.get("heading_mode", "pelvis_x") != args.heading_mode or bool(ck_a.get("decoupled_goal", False)) != args.decoupled_goal:
-        raise ValueError("Resume checkpoint heading_mode/decoupled_goal mismatch")
+    _check_ckpt_compat(ck["args"], "Resume")
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck["pi"]), critic.load_state_dict(ck["critic"])
     for opts, key in ((opt_wm, "opt_wm"), (opt_pi, "opt_pi"), (opt_v, "opt_v")):
         for o, sd in zip(opts, ck[key]):
             o.load_state_dict(sd)
+    if amp_disc is not None and "amp_disc" in ck:
+        amp_disc.load_state_dict(ck["amp_disc"])
+        if "opt_amp" in ck:
+            for o, sd in zip(opt_amp, ck["opt_amp"]):
+                o.load_state_dict(sd)
+    if mix_critic is not None and "mix_critic" in ck:
+        mix_critic.load_state_dict(ck["mix_critic"])
+        if "opt_mix_v" in ck:
+            for o, sd in zip(opt_mix_v, ck["opt_mix_v"]):
+                o.load_state_dict(sd)
     start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
+elif args.init_from:
+    ck = torch.load(args.init_from, map_location=dev)
+    _check_ckpt_compat(ck["args"], "Init-from")
+    wm.load_state_dict(ck["wm"])
+    pi.load_state_dict(ck["pi"])
+    if "critic" in ck:
+        critic.load_state_dict(ck["critic"])
+    if amp_disc is not None and "amp_disc" in ck:
+        amp_disc.load_state_dict(ck["amp_disc"])
+    if mix_critic is not None and "mix_critic" in ck:
+        mix_critic.load_state_dict(ck["mix_critic"])
+    print(f"[init_from] Loaded weights from {args.init_from} (src iter={ck.get('iteration', '?')})", flush=True)
 
 
 def _wm_rollout(s, a, xi):
@@ -217,6 +315,7 @@ def _wm_err(S_hat, s1, mask):
 
 
 _always_refresh = torch.ones(args.pi_batch, 1, dtype=torch.bool, device=dev)
+_always_refresh_tr = torch.ones(B_track, 1, dtype=torch.bool, device=dev)
 
 
 def _imag_step(S, o_hist, f, xi, xi_n, g, z_prev, refresh_t, noise_cos_t):
@@ -233,6 +332,21 @@ def _imag_step(S, o_hist, f, xi, xi_n, g, z_prev, refresh_t, noise_cos_t):
     return S1, a, o_hist, f1, g1, gw1, z
 
 
+def _imag_step_mixed(S, o_hist, f_tr, xi, xi_n, g_tr, z_tr_prev, refresh_tr_t, noise_cos_t, z_mix_t):
+    z_tr_new = pi.encode(g_tr)
+    if _use_z_noise:
+        z_tr_new = perturb_sphere_geodesic(z_tr_new, noise_cos_t, mode="uniform")
+    z_tr = torch.where(refresh_tr_t, z_tr_new, z_tr_prev) if _use_zoh else z_tr_new
+    z = torch.cat((z_tr, z_mix_t), dim=0)
+    a = pi.decode(o_hist, z)
+    S1 = wm.step(S, a, xi_n)
+    f1_tr = f_tr + 1
+    o1 = mdp.add_noise(mdp.obs(S1, a, xi))
+    o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
+    g1_tr, gw1_tr = motion.goal(f1_tr, S1[0][:B_track], S1[1][:B_track])
+    return S1, a, o_hist, f1_tr, g1_tr, gw1_tr, z_tr
+
+
 def _reward_term(S, f, a, a_prev):
     return mdp.reward(S, f, a, a_prev), mdp.soft_termination(S, f)
 
@@ -241,11 +355,17 @@ def _critic_input(S, f, xi_n, gw):
     return mdp.critic_features(S, f, xi_n, gw)
 
 
+def _mix_critic_input(S, xi_n, z):
+    return mdp.mix_critic_features(S, xi_n, z)
+
+
 wm_rollout = torch.compile(_wm_rollout, disable=args.no_compile)
 wm_err = torch.compile(_wm_err, disable=args.no_compile)
 imag_step = torch.compile(_imag_step, disable=args.no_compile)
+imag_step_mixed = torch.compile(_imag_step_mixed, disable=args.no_compile)
 reward_term = torch.compile(_reward_term, disable=args.no_compile)
 critic_input_c = torch.compile(_critic_input, disable=args.no_compile)
+mix_critic_input_c = torch.compile(_mix_critic_input, disable=args.no_compile)
 
 
 def lr_at(it: int) -> float:
@@ -269,12 +389,51 @@ def wm_update():
     return loss.detach(), (e_last.detach() * m).sum() / m.sum().clamp(min=1)
 
 
+def _buffer_amp_transitions(n: int) -> torch.Tensor:
+    with torch.no_grad():
+        tr = buffer.sample_transitions(n)
+        S0 = unflatten_state(tr["s"], num_passive=num_passive)
+        S1 = unflatten_state(tr["s1"], num_passive=num_passive)
+        bp0 = kin.forward(S0[0], S0[1], S0[2], S0[3], S0[4][..., :NUM_J], S0[5][..., :NUM_J])[0]
+        bp1 = kin.forward(S1[0], S1[1], S1[2], S1[3], S1[4][..., :NUM_J], S1[5][..., :NUM_J])[0]
+        return amp_transition_features(S0, bp0, S1, bp1, heading_mode=args.heading_mode)
+
+
+def amp_update(imag_fake_trans: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if amp_disc is None or buffer.size < 2:
+        z0 = torch.zeros((), device=dev)
+        return z0, z0, z0, z0
+    loss_acc = torch.zeros((), device=dev)
+    d_real_acc = torch.zeros((), device=dev)
+    d_fake_acc = torch.zeros((), device=dev)
+    gp_acc = torch.zeros((), device=dev)
+    n_imag = 0 if imag_fake_trans is None else imag_fake_trans.shape[0]
+    for _ in range(args.amp_steps):
+        x_real = motion.sample_amp_transitions(args.amp_batch)
+        if n_imag > 0:
+            n_from_imag = args.amp_batch // 2
+            n_from_buf = args.amp_batch - n_from_imag
+            idx = torch.randint(0, n_imag, (n_from_imag,), device=dev)
+            x_fake = torch.cat((imag_fake_trans[idx], _buffer_amp_transitions(n_from_buf)), dim=0)
+        else:
+            x_fake = _buffer_amp_transitions(args.amp_batch)
+        amp_disc.in_norm.update(torch.cat((x_real, x_fake), dim=0))
+        loss, st = amp_disc.compute_loss(x_real, x_fake, gp_weight=args.amp_gp_weight, logit_reg=args.amp_logit_reg)
+        opt_step(opt_amp, loss, amp_disc.parameters(), 1.0)
+        loss_acc += loss.detach()
+        d_real_acc += st["d_real"]
+        d_fake_acc += st["d_fake"]
+        gp_acc += st["gp"]
+    inv = 1.0 / max(args.amp_steps, 1)
+    return loss_acc * inv, d_real_acc * inv, d_fake_acc * inv, gp_acc * inv
+
+
 def sample_valid_starts(B: int):
     starts, hists, n = [], [], 0
     while n < B:
         s, h = buffer.sample_starts(2 * B, Hh)
         f = s["f"]
-        ok = f + HZ <= motion.clip_end[motion.clip_id[f]]
+        ok = (~s["is_mix"]) & (f + HZ <= motion.clip_end[motion.clip_id[f]])
         idx = ok.nonzero(as_tuple=False).squeeze(-1)[: B - n]
         starts.append({k: v[idx] for k, v in s.items()}), hists.append({k: v[idx] for k, v in h.items()})
         n += len(idx)
@@ -282,7 +441,115 @@ def sample_valid_starts(B: int):
     return cat(starts), cat(hists)
 
 
+def build_mixup_plan(f_a0: torch.Tensor, refresh_mix: torch.Tensor | None) -> dict[str, torch.Tensor]:
+    """Vectorized SLERP-blend / SLERP-transition / sphere-prior latent schedule for ``B_mix`` rollouts."""
+    bm = f_a0.shape[0]
+    p_blend, p_trans, _ = mix_mode_probs
+    f_b0 = motion.sample_valid_horizon_frames(bm, HZ, exclude_clip=motion.clip_id[f_a0])
+    u_mode = torch.rand(bm, device=dev)
+    is_blend = u_mode < p_blend
+    is_trans = (u_mode >= p_blend) & (u_mode < p_blend + p_trans)
+    is_prior = u_mode >= (p_blend + p_trans)
+    is_slerp = ~is_prior
+
+    steps = torch.arange(HZ, device=dev)
+    ts = steps.float().unsqueeze(1)  # (HZ, 1)
+    alpha_blend = (0.15 + 0.70 * torch.rand(1, bm, device=dev)).expand(HZ, bm)
+    t0 = torch.randint(0, max(1, HZ // 4), (1, bm), device=dev).float()
+    ramp_lo = max(2, HZ // 4)
+    ramp_hi = max(ramp_lo + 1, (2 * HZ) // 3)
+    ramp_len = torch.randint(ramp_lo, ramp_hi, (1, bm), device=dev).float()
+    alpha_trans = ((ts - t0) / ramp_len).clamp(0.0, 1.0)
+    # Prior mode: 50% constant random z from t=0, 50% smooth transition from z_A to random z
+    prior_const = (torch.rand(1, bm, device=dev) < 0.5).expand(HZ, bm)
+    alpha_prior = torch.where(prior_const, torch.ones_like(alpha_trans), alpha_trans)
+    alpha_seq = torch.where(
+        is_blend.unsqueeze(0),
+        alpha_blend,
+        torch.where(is_trans.unsqueeze(0), alpha_trans, alpha_prior),
+    )
+
+    end_a = motion.clip_end[motion.clip_id[f_a0]].unsqueeze(0)
+    end_b = motion.clip_end[motion.clip_id[f_b0]].unsqueeze(0)
+    f_a_goal = torch.minimum(f_a0.unsqueeze(0) + steps.unsqueeze(1), end_a)
+    f_b_goal = torch.minimum(f_b0.unsqueeze(0) + steps.unsqueeze(1), end_b)
+    f_a_next = torch.minimum(f_a0.unsqueeze(0) + steps.unsqueeze(1) + 1, end_a)
+    f_b_next = torch.minimum(f_b0.unsqueeze(0) + steps.unsqueeze(1) + 1, end_b)
+
+    with torch.set_grad_enabled(args.mix_grad_to_enc):
+        z_a_seq = pi.encode(motion.ref_goal(f_a_goal.reshape(-1))).view(HZ, bm, args.z_dim)
+        z_b_seq = pi.encode(motion.ref_goal(f_b_goal.reshape(-1))).view(HZ, bm, args.z_dim)
+        z_prior = sample_sphere_prior((1, bm, args.z_dim), dev).expand(HZ, bm, args.z_dim)
+        z_tgt_seq = torch.where(is_prior.view(1, bm, 1), z_prior, z_b_seq)
+        z_mix_seq = sphere_slerp(z_a_seq, z_tgt_seq, alpha_seq)
+        if refresh_mix is not None:
+            z_held = [z_mix_seq[0]]
+            for t in range(1, HZ):
+                z_held.append(torch.where(refresh_mix[t], z_mix_seq[t], z_held[-1]))
+            z_mix_seq = torch.stack(z_held, dim=0)
+    if not args.mix_grad_to_enc:
+        z_mix_seq = z_mix_seq.detach()
+
+    # Safety envelope: SLERP uses [min(A,B)-margin, max(A,B)+margin]; prior uses floor-safe bounds
+    pza = motion.root_p[f_a_next][..., 2]
+    pzb = motion.root_p[f_b_next][..., 2]
+    r22a = motion.root_R[f_a_next][..., 2, 2]
+    r22b = motion.root_R[f_b_next][..., 2, 2]
+    z_lo_slerp = (torch.minimum(pza, pzb) - mdp.cfg.term_height).clamp(min=args.mix_min_height)
+    z_hi_slerp = (torch.maximum(pza, pzb) + mdp.cfg.term_height).clamp(max=1.60)
+    r22_lo_slerp = torch.minimum(r22a, r22b) - mdp.cfg.term_tilt
+    z_lo = torch.where(is_prior.unsqueeze(0), torch.full_like(z_lo_slerp, args.mix_min_height), z_lo_slerp)
+    z_hi = torch.where(is_prior.unsqueeze(0), torch.full_like(z_hi_slerp, 1.60), z_hi_slerp)
+    r22_lo = torch.where(is_prior.unsqueeze(0), torch.full_like(r22_lo_slerp, -2.0), r22_lo_slerp)
+
+    return {
+        "z_seq": z_mix_seq,
+        "alpha_seq": alpha_seq,
+        "f_a_next": f_a_next,
+        "f_b_next": f_b_next,
+        "sem_mask": is_slerp.unsqueeze(0).float(),
+        "z_lo": z_lo,
+        "z_hi": z_hi,
+        "r22_lo": r22_lo,
+    }
+
+
 PROFILE = bool(int(os.environ.get("SM_PROFILE", "0")))
+
+
+def _slice_state(S, sl):
+    return tuple(x[sl] for x in S)
+
+
+def _flatten_state_seq(Ss_list, sl=None):
+    if sl is None:
+        return tuple(torch.stack([St[i] for St in Ss_list]).flatten(0, 1) for i in range(6))
+    return tuple(torch.stack([St[i][sl] for St in Ss_list]).flatten(0, 1) for i in range(6))
+
+
+def _update_critic_gae(crit_net, crit_opts, X, rews, dones, v_max: float):
+    crit_net.norm.update(X)
+    with torch.no_grad():
+        V = crit_net(X).clamp(max=v_max)
+        R = V[-1]
+        targets = []
+        for t in range(HZ - 1, -1, -1):
+            R = rews[t] + args.gamma * (1 - dones[t]) * ((1 - args.lam) * V[t + 1] + args.lam * R)
+            targets.append(R)
+        targets = torch.stack(targets[::-1]).clamp(max=v_max)
+    Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
+    n = Xf.shape[0]
+    mb = max(1, n // args.critic_minibatches)
+    v_loss = torch.zeros((), device=dev)
+    for _ in range(args.critic_epochs):
+        perm = torch.randperm(n, device=dev)
+        for i in range(args.critic_minibatches):
+            idx = perm[i * mb : (i + 1) * mb]
+            if idx.numel() == 0:
+                continue
+            v_loss = ((crit_net(Xf[idx]) - Yf[idx]) ** 2).mean()
+            opt_step(crit_opts, v_loss, crit_net.parameters(), 1.0)
+    return v_loss
 
 
 def policy_update(it: int):
@@ -297,47 +564,178 @@ def policy_update(it: int):
     o_hist = mdp.add_noise(o_hist)
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
+    if amp_disc is not None:
+        set_requires_grad(amp_disc, False)
+    if mix_critic is not None:
+        set_requires_grad(mix_critic, False)
+
     B = args.pi_batch
-    g, gw0 = motion.goal(f, S[0], S[1])
-    g0 = g
-    gw = gw0
+    amp_active = _use_amp and (it >= args.amp_warmup_iters)
+    mix_active = _use_mix and amp_active
     S0 = S
-    z = torch.zeros(B, args.z_dim, device=dev)
     refresh_mask = sample_zoh_refresh_mask(B, HZ, z_hold_choices, dev).unsqueeze(-1) if _use_zoh else None
     noise_curr = z_noise_cos_at(it, args.z_noise_cos, args.wm_only_iters, args.z_noise_warmup_iters)
     noise_cos_t = torch.tensor(noise_curr, device=dev, dtype=torch.float32)
-    Ss, As, Aps, Fs, Gws = [], [], [], [], []
-    for t in range(HZ):
-        Aps.append(a_prev)
-        ref_t = refresh_mask[t] if _use_zoh else _always_refresh
-        S, a_prev, o_hist, f, g, gw, z = imag_step(S, o_hist, f, xi, xi_n, g, z, ref_t, noise_cos_t)
-        Ss.append(S), As.append(a_prev), Fs.append(f), Gws.append(gw)
-    flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
-    S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
-    f_all = flat(Fs)
-    r, d = reward_term(S_all, f_all, flat(As), flat(Aps))
-    r, d = r.view(HZ, B), d.view(HZ, B)
-    alive = torch.cumprod(1 - d, 0)  # c_{t+1}
-    c_t = torch.cat((torch.ones(1, B, device=dev), alive[:-1]), 0)
     disc = args.gamma ** torch.arange(HZ, device=dev, dtype=torch.float32).unsqueeze(-1)
-    J = (disc * c_t * r).sum(0)
-    c = alive[-1]
-    r_sum = (c_t * r).detach().sum(0)
-    rews, dones = r.detach(), d.detach()
-    if not args.no_critic:
-        J = J + (args.gamma**HZ) * c * critic(_critic_input(S, f, xi_n, gw)).clamp(max=V_MAX)
-    loss = -J.mean()
+    flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
+
+    mix_amp_log = torch.zeros((), device=dev)
+    mix_sem_log = torch.zeros((), device=dev)
+    mix_surv_log = torch.zeros((), device=dev)
+    imag_fake_trans: torch.Tensor | None = None
+
+    if mix_active:
+        f_tr = f[:B_track]
+        g_tr, gw_tr0 = motion.goal(f_tr, S[0][:B_track], S[1][:B_track])
+        g0_unif = g_tr
+        gw_tr = gw_tr0
+        z_tr = torch.zeros(B_track, args.z_dim, device=dev)
+        refresh_mix = refresh_mask[:, B_track:] if _use_zoh else None
+        plan = build_mixup_plan(f[B_track:], refresh_mix)
+        z_mix_seq = plan["z_seq"]
+
+        Ss, As, Aps, Fs_tr, Gws_tr = [], [], [], [], []
+        for t in range(HZ):
+            Aps.append(a_prev)
+            ref_tr_t = refresh_mask[t, :B_track] if _use_zoh else _always_refresh_tr
+            S, a_prev, o_hist, f_tr, g_tr, gw_tr, z_tr = imag_step_mixed(
+                S, o_hist, f_tr, xi, xi_n, g_tr, z_tr, ref_tr_t, noise_cos_t, z_mix_seq[t]
+            )
+            Ss.append(S), As.append(a_prev), Fs_tr.append(f_tr), Gws_tr.append(gw_tr)
+
+        S_all = _flatten_state_seq(Ss)
+        fk_all = kin.forward(S_all[0], S_all[1], S_all[2], S_all[3], S_all[4][..., :NUM_J], S_all[5][..., :NUM_J])
+        with torch.no_grad():
+            bp0 = kin.forward(S0[0], S0[1], S0[2], S0[3], S0[4][..., :NUM_J], S0[5][..., :NUM_J])[0]
+        bp_seq = fk_all[0].view(HZ, B, 14, 3)
+        S_prev_all = tuple(
+            torch.cat((S0[i].unsqueeze(0), torch.stack([St[i] for St in Ss[:-1]], 0)), 0).flatten(0, 1)
+            for i in range(6)
+        )
+        bp_prev_all = torch.cat((bp0.unsqueeze(0), bp_seq[:-1]), 0).flatten(0, 1)
+        amp_trans = amp_transition_features(S_prev_all, bp_prev_all, S_all, fk_all[0], heading_mode=args.heading_mode).view(
+            HZ, B, AMP_TRANS_DIM
+        )
+        r_amp = amp_disc.style_reward(amp_trans) * CONTROL_DT  # (HZ, B)
+        imag_fake_trans = amp_trans[:, B_track:].detach().reshape(-1, AMP_TRANS_DIM)
+
+        # ---- Tracking slice [:B_track] ----
+        S_tr = _flatten_state_seq(Ss, slice(None, B_track))
+        fk_tr = tuple(x.view(HZ, B, *x.shape[1:])[:, :B_track].reshape(-1, *x.shape[1:]) for x in fk_all)
+        f_tr_all = flat(Fs_tr)
+        a_tr_all = torch.stack(As)[:, :B_track].reshape(-1, NUM_J)
+        ap_tr_all = torch.stack(Aps)[:, :B_track].reshape(-1, NUM_J)
+        r_tr = mdp.reward(S_tr, f_tr_all, a_tr_all, ap_tr_all, fk=fk_tr).view(HZ, B_track)
+        if args.track_amp_weight > 0.0:
+            r_tr = r_tr + args.track_amp_weight * r_amp[:, :B_track]
+        d_tr = mdp.soft_termination(S_tr, f_tr_all).view(HZ, B_track)
+        alive_tr = torch.cumprod(1.0 - d_tr, 0)
+        c_tr_t = torch.cat((torch.ones(1, B_track, device=dev), alive_tr[:-1]), 0)
+        J_tr = (disc * c_tr_t * r_tr).sum(0)
+        c_tr = alive_tr[-1]
+        r_sum = (c_tr_t * r_tr).detach().sum(0)
+        rews_tr, dones_tr = r_tr.detach(), d_tr.detach()
+        if not args.no_critic:
+            J_tr = J_tr + (args.gamma**HZ) * c_tr * critic(_critic_input(_slice_state(S, slice(None, B_track)), f_tr, xi_n[:B_track], gw_tr)).clamp(max=V_MAX)
+
+        # ---- Mixup slice [B_track:] ----
+        S_mx = _flatten_state_seq(Ss, slice(B_track, None))
+        a_mx_all = torch.stack(As)[:, B_track:].reshape(-1, NUM_J)
+        ap_mx_all = torch.stack(Aps)[:, B_track:].reshape(-1, NUM_J)
+        r_mx_amp = args.amp_weight * r_amp[:, B_track:]
+        r_mx_reg = mdp.mix_reg_penalty(S_mx, a_mx_all, ap_mx_all).view(HZ, B_mix)
+        if args.mix_semantic_weight > 0.0 and args.mix_semantic_mode != "none":
+            r_mx_sem = (
+                args.mix_semantic_weight
+                * mdp.mix_semantic_reward(
+                    S_mx,
+                    plan["f_a_next"].reshape(-1),
+                    plan["f_b_next"].reshape(-1),
+                    plan["alpha_seq"].reshape(-1),
+                    mode=args.mix_semantic_mode,
+                ).view(HZ, B_mix)
+                * plan["sem_mask"]
+            )
+        else:
+            r_mx_sem = torch.zeros(HZ, B_mix, device=dev)
+        r_mx = r_mx_amp + args.mix_alive_weight * CONTROL_DT + r_mx_reg + r_mx_sem
+        d_mx = mdp.mix_soft_termination(
+            S_mx,
+            z_lo=plan["z_lo"].reshape(-1),
+            z_hi=plan["z_hi"].reshape(-1),
+            r22_lo=plan["r22_lo"].reshape(-1),
+        ).view(HZ, B_mix)
+        alive_mx = torch.cumprod(1.0 - d_mx, 0)
+        c_mx_t = torch.cat((torch.ones(1, B_mix, device=dev), alive_mx[:-1]), 0)
+        J_mx = (disc * c_mx_t * r_mx).sum(0)
+        c_mx = alive_mx[-1]
+        rews_mx, dones_mx = r_mx.detach(), d_mx.detach()
+        if mix_critic is not None:
+            J_mx = J_mx + (args.gamma**HZ) * c_mx * mix_critic(
+                _mix_critic_input(_slice_state(S, slice(B_track, None)), xi_n[B_track:], z_mix_seq[-1].detach())
+            ).clamp(max=V_MIX_MAX)
+
+        loss = -(J_tr.sum() + J_mx.sum()) / float(B)
+        c = c_tr
+        mix_amp_log = (r_amp[:, B_track:].detach() / CONTROL_DT).mean()
+        mix_sem_log = (r_mx_sem.detach() / max(args.mix_semantic_weight, 1e-6) / CONTROL_DT).mean() if args.mix_semantic_weight > 0 else torch.zeros((), device=dev)
+        mix_surv_log = c_mx.mean().detach()
+    else:
+        g, gw0 = motion.goal(f, S[0], S[1])
+        g0_unif = g
+        gw = gw0
+        z = torch.zeros(B, args.z_dim, device=dev)
+        Ss, As, Aps, Fs, Gws = [], [], [], [], []
+        for t in range(HZ):
+            Aps.append(a_prev)
+            ref_t = refresh_mask[t] if _use_zoh else _always_refresh
+            S, a_prev, o_hist, f, g, gw, z = imag_step(S, o_hist, f, xi, xi_n, g, z, ref_t, noise_cos_t)
+            Ss.append(S), As.append(a_prev), Fs.append(f), Gws.append(gw)
+        S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
+        f_all = flat(Fs)
+        if amp_active and args.track_amp_weight > 0.0:
+            fk_all = kin.forward(S_all[0], S_all[1], S_all[2], S_all[3], S_all[4][..., :NUM_J], S_all[5][..., :NUM_J])
+            with torch.no_grad():
+                bp0 = kin.forward(S0[0], S0[1], S0[2], S0[3], S0[4][..., :NUM_J], S0[5][..., :NUM_J])[0]
+            bp_seq = fk_all[0].view(HZ, B, 14, 3)
+            S_prev_all = tuple(
+                torch.cat((S0[i].unsqueeze(0), torch.stack([St[i] for St in Ss[:-1]], 0)), 0).flatten(0, 1)
+                for i in range(6)
+            )
+            bp_prev_all = torch.cat((bp0.unsqueeze(0), bp_seq[:-1]), 0).flatten(0, 1)
+            amp_trans = amp_transition_features(S_prev_all, bp_prev_all, S_all, fk_all[0], heading_mode=args.heading_mode).view(
+                HZ, B, AMP_TRANS_DIM
+            )
+            r_amp = amp_disc.style_reward(amp_trans) * CONTROL_DT
+            imag_fake_trans = amp_trans.detach().reshape(-1, AMP_TRANS_DIM)
+            r = mdp.reward(S_all, f_all, flat(As), flat(Aps), fk=fk_all).view(HZ, B) + args.track_amp_weight * r_amp
+            d = mdp.soft_termination(S_all, f_all).view(HZ, B)
+        else:
+            r, d = reward_term(S_all, f_all, flat(As), flat(Aps))
+            r, d = r.view(HZ, B), d.view(HZ, B)
+        alive = torch.cumprod(1 - d, 0)  # c_{t+1}
+        c_t = torch.cat((torch.ones(1, B, device=dev), alive[:-1]), 0)
+        J = (disc * c_t * r).sum(0)
+        c = alive[-1]
+        r_sum = (c_t * r).detach().sum(0)
+        rews_tr, dones_tr = r.detach(), d.detach()
+        if not args.no_critic:
+            J = J + (args.gamma**HZ) * c * critic(_critic_input(S, f, xi_n, gw)).clamp(max=V_MAX)
+        loss = -J.mean()
+
+    n_unif = g0_unif.shape[0]
     if args.z_unif_weight > 0.0:
-        idx_u = torch.randperm(B, device=dev)[:512] if B > 512 else torch.arange(B, device=dev)
-        z_unif = spherical_uniformity_loss(pi.encode(g0[idx_u]), t=2.0, max_samples=512)
+        idx_u = torch.randperm(n_unif, device=dev)[:512] if n_unif > 512 else torch.arange(n_unif, device=dev)
+        z_unif = spherical_uniformity_loss(pi.encode(g0_unif[idx_u]), t=2.0, max_samples=512)
         loss = loss + args.z_unif_weight * z_unif
         z_unif_log = z_unif.detach()
     elif args.latent_mode == "sphere":
         with torch.no_grad():
-            idx_u = torch.randperm(B, device=dev)[:512] if B > 512 else torch.arange(B, device=dev)
-            z_unif_log = spherical_uniformity_loss(pi.encode(g0[idx_u]), t=2.0, max_samples=512)
+            idx_u = torch.randperm(n_unif, device=dev)[:512] if n_unif > 512 else torch.arange(n_unif, device=dev)
+            z_unif_log = spherical_uniformity_loss(pi.encode(g0_unif[idx_u]), t=2.0, max_samples=512)
     else:
         z_unif_log = torch.zeros((), device=dev)
+
     if PROFILE:
         torch.cuda.synchronize(); tq1 = time.time()
     gn = opt_step(opt_pi, loss, pi.parameters(), 1.0, clip_value=0.1)
@@ -345,48 +743,105 @@ def policy_update(it: int):
         torch.cuda.synchronize(); tq2 = time.time()
     set_requires_grad(wm, True)
     set_requires_grad(critic, True)
+    if amp_disc is not None:
+        set_requires_grad(amp_disc, True)
+    if mix_critic is not None:
+        set_requires_grad(mix_critic, True)
+
     # ---------------- critic: GAE(lambda) targets over the imagined transitions ----------------
-    v_loss = torch.zeros(())
+    v_loss = torch.zeros((), device=dev)
     if not args.no_critic:
-        with torch.no_grad():
-            S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
-            f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
-            g_c = torch.cat((gw0.unsqueeze(0), torch.stack(Gws)), 0).flatten(0, 1)
-            xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
-            X = critic_input_c(S_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
-        critic.norm.update(X)
-        with torch.no_grad():
-            V = critic(X).clamp(max=V_MAX)
-            R = V[-1]
-            targets = []
-            for t in range(HZ - 1, -1, -1):
-                R = rews[t] + args.gamma * (1 - dones[t]) * ((1 - args.lam) * V[t + 1] + args.lam * R)
-                targets.append(R)
-            targets = torch.stack(targets[::-1]).clamp(max=V_MAX)  # (H, B)
-        Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
-        n = Xf.shape[0]
-        mb = n // args.critic_minibatches
-        for _ in range(args.critic_epochs):
-            perm = torch.randperm(n, device=dev)
-            for i in range(args.critic_minibatches):
-                idx = perm[i * mb : (i + 1) * mb]
-                v_loss = ((critic(Xf[idx]) - Yf[idx]) ** 2).mean()
-                opt_step(opt_v, v_loss, critic.parameters(), 1.0)
+        if mix_active:
+            with torch.no_grad():
+                S_c = tuple(
+                    torch.cat((S0[i][:B_track].unsqueeze(0), torch.stack([St[i][:B_track].detach() for St in Ss])), 0).flatten(0, 1)
+                    for i in range(6)
+                )
+                f_c = torch.cat((s["f"][:B_track].unsqueeze(0), torch.stack(Fs_tr)), 0).flatten()
+                g_c = torch.cat((gw_tr0.unsqueeze(0), torch.stack(Gws_tr)), 0).flatten(0, 1)
+                xi_c = xi_n[:B_track].unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
+                X_tr = critic_input_c(S_c, f_c, xi_c, g_c).view(HZ + 1, B_track, -1)
+            v_loss = _update_critic_gae(critic, opt_v, X_tr, rews_tr, dones_tr, V_MAX)
+            if mix_critic is not None:
+                with torch.no_grad():
+                    S_mc = tuple(
+                        torch.cat((S0[i][B_track:].unsqueeze(0), torch.stack([St[i][B_track:].detach() for St in Ss])), 0).flatten(0, 1)
+                        for i in range(6)
+                    )
+                    xi_mc = xi_n[B_track:].unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
+                    z_mc = torch.cat((z_mix_seq.detach(), z_mix_seq[-1:].detach()), 0).flatten(0, 1)
+                    X_mx = mix_critic_input_c(S_mc, xi_mc, z_mc).view(HZ + 1, B_mix, -1)
+                _update_critic_gae(mix_critic, opt_mix_v, X_mx, rews_mx, dones_mx, V_MIX_MAX)
+        else:
+            with torch.no_grad():
+                S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
+                f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
+                g_c = torch.cat((gw0.unsqueeze(0), torch.stack(Gws)), 0).flatten(0, 1)
+                xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
+                X = critic_input_c(S_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
+            v_loss = _update_critic_gae(critic, opt_v, X, rews_tr, dones_tr, V_MAX)
+
     if PROFILE:
         torch.cuda.synchronize()
         print(f"[prof] imagine fwd {1e3*(tq1-tq0):.0f} ms | bwd {1e3*(tq2-tq1):.0f} ms | critic {1e3*(time.time()-tq2):.0f} ms", flush=True)
-    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach(), z_unif_log, noise_curr
+    return (
+        loss.detach(),
+        v_loss.detach(),
+        (r_sum / HZ / 0.1).mean(),
+        gn.detach(),
+        c.mean().detach(),
+        z_unif_log,
+        noise_curr,
+        mix_amp_log,
+        mix_sem_log,
+        mix_surv_log,
+        imag_fake_trans,
+    )
 
 
 # ------------------------------------------------------------------------------------------------
 sim_cfg = make_sim(dev, args)
 with launch_simulation(sim_cfg, args):
-    env = TrackingSim(sim_cfg, args.num_envs, motion, mdp, gamma=args.gamma, randomize_head_shell=randomize_head_shell)
+    env = TrackingSim(
+        sim_cfg,
+        args.num_envs,
+        motion,
+        mdp,
+        gamma=args.gamma,
+        randomize_head_shell=randomize_head_shell,
+        sim_mix_frac=args.sim_mix_frac,
+        mix_min_height=args.mix_min_height,
+    )
     buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, state_dim=state_dim, xi_dim=xi_dim)
     obs_hist = torch.zeros(args.num_envs, Hh, OBS_DIM, device=dev)
     z_hold_choices_t = torch.tensor(z_hold_choices, dtype=torch.long, device=dev)
     env_z = torch.zeros(args.num_envs, args.z_dim, device=dev)
     env_z_hold = torch.ones(args.num_envs, dtype=torch.long, device=dev)
+    n_sim_mix = env.n_mix_envs
+    n_sim_tr = args.num_envs - n_sim_mix
+    if n_sim_mix > 0:
+        sim_mix_mode = torch.zeros(n_sim_mix, dtype=torch.long, device=dev)  # 0=blend, 1=trans, 2=prior
+        sim_mix_fb = torch.zeros(n_sim_mix, dtype=torch.long, device=dev)
+        sim_mix_alpha = torch.full((n_sim_mix,), 0.5, device=dev)
+        sim_mix_t0 = torch.zeros(n_sim_mix, device=dev)
+        sim_mix_len = torch.full((n_sim_mix,), 25.0, device=dev)
+        sim_mix_zprior = sample_sphere_prior((n_sim_mix, args.z_dim), dev)
+
+    @torch.no_grad()
+    def _refresh_sim_mix_plans(fresh_mix: torch.Tensor, f_mix_a: torch.Tensor):
+        ids = fresh_mix.nonzero(as_tuple=False).squeeze(-1)
+        if ids.numel() == 0:
+            return
+        k = int(ids.numel())
+        p_blend, p_trans, _ = mix_mode_probs
+        u = torch.rand(k, device=dev)
+        mode = torch.where(u < p_blend, 0, torch.where(u < p_blend + p_trans, 1, 2))
+        sim_mix_mode[ids] = mode
+        sim_mix_fb[ids] = motion.sample_valid_horizon_frames(k, HZ, exclude_clip=motion.clip_id[f_mix_a[ids]])
+        sim_mix_alpha[ids] = 0.15 + 0.70 * torch.rand(k, device=dev)
+        sim_mix_t0[ids] = torch.randint(5, 25, (k,), device=dev).float()
+        sim_mix_len[ids] = torch.randint(15, 45, (k,), device=dev).float()
+        sim_mix_zprior[ids] = sample_sphere_prior((k, args.z_dim), dev)
 
     @torch.no_grad()
     def collect(n_steps: int, stats: dict):
@@ -398,15 +853,32 @@ with launch_simulation(sim_cfg, args):
             obs_hist = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(obs_hist), torch.cat((obs_hist[:, 1:], o.unsqueeze(1)), 1))
             g, _ = motion.goal(env.f, S[0], S[1])
             pi.obs_norm.update(o)
-            pi.goal_norm.update(g)
+            pi.goal_norm.update(g[:n_sim_tr] if n_sim_mix > 0 else g)
+            z_cmd = pi.encode(g)
+            if n_sim_mix > 0:
+                fresh_mix = fresh[n_sim_tr:]
+                _refresh_sim_mix_plans(fresh_mix, env.f[n_sim_tr:])
+                ep_m = env.ep_step[n_sim_tr:].float()
+                z_a_m = z_cmd[n_sim_tr:]
+                z_b_m = pi.encode(motion.ref_goal(sim_mix_fb))
+                is_blend = sim_mix_mode == 0
+                is_prior = sim_mix_mode == 2
+                alpha_ramp = ((ep_m - sim_mix_t0) / sim_mix_len).clamp(0.0, 1.0)
+                alpha_m = torch.where(is_blend, sim_mix_alpha, alpha_ramp)
+                z_tgt_m = torch.where(is_prior[:, None], sim_mix_zprior, z_b_m)
+                z_mix_m = sphere_slerp(z_a_m, z_tgt_m, alpha_m)
+                z_cmd = torch.cat((z_cmd[:n_sim_tr], z_mix_m), dim=0)
+                # Advance partner frames for next step
+                end_b = motion.clip_end[motion.clip_id[sim_mix_fb]]
+                sim_mix_fb[:] = torch.minimum(sim_mix_fb + 1, end_b)
             if _use_zoh:
                 new_hold = z_hold_choices_t[torch.randint(0, len(z_hold_choices), (args.num_envs,), device=dev)]
                 env_z_hold = torch.where(fresh, new_hold, env_z_hold)
                 refresh = fresh | ((env.ep_step % env_z_hold) == 0)
-                env_z = torch.where(refresh[:, None], pi.encode(g), env_z)
+                env_z = torch.where(refresh[:, None], z_cmd, env_z)
                 a = pi.decode(obs_hist, env_z)
             else:
-                a = pi(obs_hist, g)
+                a = pi.decode(obs_hist, z_cmd)
             a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
             out = env.step(a)
             buffer.add(out)
@@ -414,14 +886,18 @@ with launch_simulation(sim_cfg, args):
             wm.in_norm.update(wm.inputs(S0, out["a"], normalize_xi(out["xi"])))
             wm.out_norm.update(wm.targets(S0, S1))
             sim_steps += args.num_envs
-            stats["r"].append(out["r"].mean() / 0.1)
+            stats["r"].append((out["r"][:n_sim_tr].mean() if n_sim_mix > 0 else out["r"].mean()) / 0.1)
             if "ep_len" in out:
                 stats["ep_len"].append(out["ep_len"].mean())
                 stats["ep_ret"].append(out["ep_ret_norm"].mean())
-                stats["term"].append(out["term"].float().sum())
-                stats["done"].append(out["done"].float().sum())
+                stats["term"].append((out["track_term"] if "track_term" in out else out["term"]).float().sum())
+                stats["done"].append((out["track_done"] if "track_done" in out else out["done"]).float().sum())
+            if "mix_ep_len" in out:
+                stats["mix_ep_len"].append(out["mix_ep_len"].mean())
+                stats["mix_term"].append(out["mix_term"].float().sum())
+                stats["mix_done"].append(out["mix_done"].float().sum())
 
-    stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
+    stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": [], "mix_ep_len": [], "mix_term": [], "mix_done": []}
     import signal
     stop_requested = [False]
     def request_stop(signum, frame):
@@ -434,25 +910,37 @@ with launch_simulation(sim_cfg, args):
         collect(max(args.warmup_steps, args.wm_window), stats)
     log_path = os.path.join(args.log_dir, "train_log.csv")
     log_extra_cols = True
+    log_mix_cols = _log_mix_cols
     if start_it > 0 and os.path.exists(log_path) and os.path.getsize(log_path) > 0:
         with open(log_path) as _lf:
             _hdr = _lf.readline().strip().split(",")
         log_extra_cols = "z_unif" in _hdr
+        log_mix_cols = "amp_loss" in _hdr
     log_f = open(log_path, "a")
     if start_it == 0 or os.path.getsize(log_path) == 0:
-        log_f.write(
+        hdr = (
             "iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,"
-            "imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr,z_unif,z_noise_curr\n"
+            "imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr,z_unif,z_noise_curr"
         )
+        if log_mix_cols:
+            hdr += ",amp_loss,amp_d_real,amp_d_fake,amp_gp,mix_amp_r,mix_sem_r,mix_surv,sim_mix_len,sim_mix_term"
+        log_f.write(hdr + "\n")
     t_start = time.time() - wall_offset
     t_log = time.time()
     step_acc = 0.0
-    agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "zu": [], "zn": []}
+    agg = {
+        "wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "zu": [], "zn": [],
+        "amp_l": [], "amp_dr": [], "amp_df": [], "amp_gp": [], "mx_amp": [], "mx_sem": [], "mx_surv": [],
+    }
     for it in range(start_it, args.iterations):
         lr = lr_at(it)
-        for o in (*opt_wm, *opt_pi, *opt_v):
+        lr_scale = lr / max(args.lr, 1e-12)
+        for o in (*opt_wm, *opt_pi, *opt_v, *opt_mix_v):
             for gparam in o.param_groups:
                 gparam["lr"] = lr
+        for o in opt_amp:
+            for gparam in o.param_groups:
+                gparam["lr"] = args.amp_lr * lr_scale
         step_acc += 1.0 / args.utd
         n = int(step_acc)
         step_acc -= n
@@ -467,13 +955,18 @@ with launch_simulation(sim_cfg, args):
         if prof:
             torch.cuda.synchronize(); tp2 = time.time()
         agg["wm"].append(l), agg["wm8"].append(e8)
+        imag_fake_trans = None
         if it >= args.wm_only_iters:
-            pl, vl, ir, gn, surv, zu, zn = policy_update(it)
+            pl, vl, ir, gn, surv, zu, zn, mx_amp, mx_sem, mx_surv, imag_fake_trans = policy_update(it)
             if prof:
                 torch.cuda.synchronize(); tp3 = time.time()
                 print(f"[prof] collect {1e3*(tp1-tp0):.0f} ms ({n} steps) | wm {1e3*(tp2-tp1):.0f} ms | policy+critic {1e3*(tp3-tp2):.0f} ms", flush=True)
             agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
             agg["zu"].append(zu), agg["zn"].append(zn)
+            agg["mx_amp"].append(mx_amp), agg["mx_sem"].append(mx_sem), agg["mx_surv"].append(mx_surv)
+        if _use_amp:
+            al, adr, adf, agp = amp_update(imag_fake_trans)
+            agg["amp_l"].append(al), agg["amp_dr"].append(adr), agg["amp_df"].append(adf), agg["amp_gp"].append(agp)
         if (it + 1) % args.log_every == 0:
             mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
             ips = args.log_every / (time.time() - t_log)
@@ -484,11 +977,25 @@ with launch_simulation(sim_cfg, args):
                    mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean(stats["ep_len"]), mean(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
             if log_extra_cols:
                 row.extend([mean(agg["zu"]), mean(agg["zn"])])
+            mix_msg = ""
+            if log_mix_cols:
+                mix_term_frac = float(sum(float(v) for v in stats["mix_term"]) / max(sum(float(v) for v in stats["mix_done"]), 1))
+                row.extend([
+                    mean(agg["amp_l"]), mean(agg["amp_dr"]), mean(agg["amp_df"]), mean(agg["amp_gp"]),
+                    mean(agg["mx_amp"]), mean(agg["mx_sem"]), mean(agg["mx_surv"]),
+                    mean(stats["mix_ep_len"]), mix_term_frac,
+                ])
+                mix_msg = (
+                    f" | amp {mean(agg['amp_l']):.3f} (D {mean(agg['amp_dr']):.2f}/{mean(agg['amp_df']):.2f})"
+                    f" mix_r {mean(agg['mx_amp']):.2f}/{mean(agg['mx_sem']):.2f} mix_surv {mean(agg['mx_surv']):.2f}"
+                )
+                if n_sim_mix > 0:
+                    mix_msg += f" sim_mix {mean(stats['mix_ep_len']):.0f}/{mix_term_frac:.2f}"
             log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row) + "\n")
             log_f.flush()
             extra_msg = f" | z_unif {mean(agg['zu']):.3f} z_cos {mean(agg['zn']):.4f}" if args.latent_mode == "sphere" else ""
             print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
-                  f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f}{extra_msg} | {ips:.2f} it/s", flush=True)  # fmt: skip
+                  f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f}{extra_msg}{mix_msg} | {ips:.2f} it/s", flush=True)  # fmt: skip
             stats = {k: [] for k in stats}
             agg = {k: [] for k in agg}
         timed_out = args.max_train_seconds > 0 and time.monotonic() - run_started >= args.max_train_seconds
@@ -498,10 +1005,19 @@ with launch_simulation(sim_cfg, args):
                   "opt_pi": [o.state_dict() for o in opt_pi], "opt_v": [o.state_dict() for o in opt_v], "iteration": it + 1,
                   "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
                   "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
+            if amp_disc is not None:
+                ck["amp_disc"] = amp_disc.state_dict()
+                ck["opt_amp"] = [o.state_dict() for o in opt_amp]
+            if mix_critic is not None:
+                ck["mix_critic"] = mix_critic.state_dict()
+                ck["opt_mix_v"] = [o.state_dict() for o in opt_mix_v]
             last = os.path.join(args.log_dir, "last.pt")
             torch.save(ck, last + ".tmp")
             os.replace(last + ".tmp", last)
-            small = {k: ck[k] for k in ("pi", "wm", "iteration", "wall_time", "sim_steps", "args", "saved_at")}
+            small_keys = ["pi", "wm", "iteration", "wall_time", "sim_steps", "args", "saved_at"]
+            if amp_disc is not None:
+                small_keys.append("amp_disc")
+            small = {k: ck[k] for k in small_keys}
             path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
             torch.save(small, path + ".tmp")
             os.replace(path + ".tmp", path)

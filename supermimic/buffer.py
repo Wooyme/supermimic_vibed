@@ -16,6 +16,7 @@ FIELDS = {
     "f": ((), torch.long),
     "ep_step": ((), torch.int32),
     "done": ((), torch.bool),
+    "is_mix": ((), torch.bool),
 }
 
 
@@ -35,7 +36,12 @@ class ReplayBuffer:
 
     def add(self, tr: dict):
         for k in FIELDS:
-            self.data[k][self.ptr] = tr[k]
+            if k in tr:
+                self.data[k][self.ptr] = tr[k]
+            elif k == "is_mix":
+                self.data[k][self.ptr].zero_()
+            else:
+                raise KeyError(k)
         self.ptr = (self.ptr + 1) % self.T
         self.size = min(self.size + 1, self.T)
 
@@ -70,6 +76,42 @@ class ReplayBuffer:
         back = torch.minimum(back, age.unsqueeze(-1))  # stay inside the buffer
         hrows = self._row(age.unsqueeze(-1) - back)
         henv = env.unsqueeze(-1).expand_as(hrows)
-        start = {k: self.data[k][row, env] for k in ("s", "a_prev", "xi", "f")}
+        start = {k: self.data[k][row, env] for k in ("s", "a_prev", "xi", "f", "is_mix")}
         hist_d = {k: self.data[k][hrows, henv] for k in ("s", "a_prev", "xi", "f")}
         return start, hist_d
+
+    def sample_transitions(self, B: int, prefer_non_terminal: bool = True) -> dict[str, torch.Tensor]:
+        """Sample ``B`` single-step real-simulator transitions ``(s, s1, is_mix)`` for AMP training."""
+        if self.size < 1:
+            raise ValueError("Cannot sample transitions from an empty replay buffer")
+        if not prefer_non_terminal:
+            age = torch.randint(0, self.size, (B,), device=self.device)
+            env = torch.randint(0, self.N, (B,), device=self.device)
+            row = self._row(age)
+            return {k: self.data[k][row, env] for k in ("s", "s1", "is_mix")}
+        s_list, s1_list, mix_list = [], [], []
+        got = 0
+        for _ in range(8):
+            draw = max(2 * (B - got), 64)
+            age = torch.randint(0, self.size, (draw,), device=self.device)
+            env = torch.randint(0, self.N, (draw,), device=self.device)
+            row = self._row(age)
+            ok = ~self.data["done"][row, env]
+            idx = ok.nonzero(as_tuple=False).squeeze(-1)[: B - got]
+            if idx.numel() > 0:
+                r_ok, e_ok = row[idx], env[idx]
+                s_list.append(self.data["s"][r_ok, e_ok])
+                s1_list.append(self.data["s1"][r_ok, e_ok])
+                mix_list.append(self.data["is_mix"][r_ok, e_ok])
+                got += int(idx.numel())
+                if got >= B:
+                    break
+        if got < B:
+            rem = B - got
+            age = torch.randint(0, self.size, (rem,), device=self.device)
+            env = torch.randint(0, self.N, (rem,), device=self.device)
+            row = self._row(age)
+            s_list.append(self.data["s"][row, env])
+            s1_list.append(self.data["s1"][row, env])
+            mix_list.append(self.data["is_mix"][row, env])
+        return {"s": torch.cat(s_list), "s1": torch.cat(s1_list), "is_mix": torch.cat(mix_list)}

@@ -58,7 +58,8 @@ SAFE_SURVIVAL_THRESHOLD = 0.95
 SAFE_RETURN_THRESHOLD = 0.70
 
 SUITE_ALIASES = {
-    "all": ("online", "offline", "margin", "geometry"),
+    "all": ("online", "offline", "margin", "geometry", "interp"),
+    "core": ("online", "offline", "margin", "geometry"),
     "a": ("online",),
     "online": ("online",),
     "b": ("offline",),
@@ -67,6 +68,8 @@ SUITE_ALIASES = {
     "margin": ("margin",),
     "d": ("geometry",),
     "geometry": ("geometry",),
+    "e": ("interp",),
+    "interp": ("interp",),
 }
 
 
@@ -1511,6 +1514,500 @@ def run_margin_probe_suite(
 
 
 # ---------------------------------------------------------------------------
+# Suite E: Closed-loop Interpolation, Cross-Motion Transition & Sphere Prior
+# ---------------------------------------------------------------------------
+
+
+def _select_interp_pairs(
+    clip_names: list[str],
+    clip_start: np.ndarray,
+    clip_len: np.ndarray,
+    *,
+    num_pairs: int,
+    min_steps: int,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Deterministically sample stratified (A, B) clip pairs (75% cross-family, 25% within-family)."""
+    rng = np.random.default_rng(seed + 7919)
+    n_clips = len(clip_names)
+    if n_clips == 0:
+        raise ValueError("Motion library has no clips.")
+    fams = [parse_action_family(n) for n in clip_names]
+    eligible = [c for c in range(n_clips) if int(clip_len[c]) > max(2, min_steps)]
+    if not eligible:
+        eligible = list(range(n_clips))
+
+    def _pick_start(c: int) -> int:
+        c_start = int(clip_start[c])
+        c_len = int(clip_len[c])
+        max_off = max(0, c_len - 1 - min_steps)
+        return c_start + (int(rng.integers(0, max_off + 1)) if max_off > 0 else 0)
+
+    pairs: list[dict[str, Any]] = []
+    for i in range(num_pairs):
+        ca = int(eligible[i % len(eligible)])
+        want_cross = (i % 4) != 3
+        if want_cross:
+            cands = [c for c in eligible if fams[c] != fams[ca]]
+        else:
+            cands = [c for c in eligible if fams[c] == fams[ca] and c != ca]
+        if not cands:
+            cands = [c for c in eligible if c != ca] or [ca]
+        cb = int(cands[int(rng.integers(0, len(cands)))])
+        pairs.append(
+            {
+                "pair_id": i,
+                "clip_a": ca,
+                "clip_b": cb,
+                "name_a": clip_names[ca],
+                "name_b": clip_names[cb],
+                "family_a": fams[ca],
+                "family_b": fams[cb],
+                "cross_family": fams[ca] != fams[cb],
+                "start_a": _pick_start(ca),
+                "start_b": _pick_start(cb),
+            }
+        )
+    return pairs
+
+
+def _spearman_rank_corr(x: np.ndarray, y: np.ndarray) -> float:
+    """Rank correlation between two 1D arrays without scipy dependency."""
+    if len(x) < 2:
+        return float("nan")
+    rx = np.argsort(np.argsort(x)).astype(np.float64)
+    ry = np.argsort(np.argsort(y)).astype(np.float64)
+    rx -= rx.mean()
+    ry -= ry.mean()
+    denom = float(np.linalg.norm(rx) * np.linalg.norm(ry))
+    return float((rx @ ry) / denom) if denom > 1e-12 else 0.0
+
+
+@torch.no_grad()
+def _run_interp_batch(
+    env,
+    pi,
+    motion,
+    mdp,
+    tracked_ids: torch.Tensor,
+    start_frames: torch.Tensor,
+    z_seq: torch.Tensor,
+    *,
+    hist_len: int,
+    heading_mode: str,
+    min_height: float,
+    amp_disc=None,
+    eval_f_a: torch.Tensor | None = None,
+    eval_f_b: torch.Tensor | None = None,
+    post_b_start: int | None = None,
+    record_limit: int = 0,
+) -> dict[str, Any]:
+    """Execute ``M`` closed-loop rollouts of length ``T`` driven by precomputed ``z_seq (T, M, D)``."""
+    from supermimic.mdp import MAX_STEP_REWARD, NUM_J, amp_transition_features
+    from supermimic.rotations import mat_to_quat
+
+    T, M, _ = z_seq.shape
+    dev = z_seq.device
+    cap = env.N
+
+    surv_all = np.zeros(M, dtype=bool)
+    alive_steps_all = np.zeros(M, dtype=np.float64)
+    act_rate_all = np.zeros(M, dtype=np.float64)
+    jlim_all = np.zeros(M, dtype=np.float64)
+    amp_score_all = np.full(M, np.nan, dtype=np.float64)
+    mean_pz_all = np.zeros(M, dtype=np.float64)
+    q_steady_all = np.zeros((M, NUM_J), dtype=np.float64)
+    d_to_a_all = np.full(M, np.nan, dtype=np.float64)
+    d_to_b_all = np.full(M, np.nan, dtype=np.float64)
+    post_b_ret_all = np.full(M, np.nan, dtype=np.float64)
+    post_b_surv_all = np.full(M, np.nan, dtype=np.float64)
+
+    rec_root_p, rec_root_quat, rec_q, rec_f, rec_alive = [], [], [], [], []
+
+    for c0 in range(0, M, cap):
+        c1 = min(c0 + cap, M)
+        n_act = c1 - c0
+        ids = torch.arange(env.N, device=dev)
+        f_init = torch.empty(env.N, dtype=torch.long, device=dev)
+        f_init[:n_act] = start_frames[c0:c1]
+        if n_act < env.N:
+            f_init[n_act:] = start_frames[c0]
+        env.done_eval[:] = False
+        env.failed_eval[:] = False
+        env.reset(ids, f_init)
+        env.refresh()
+
+        alive = torch.ones(n_act, dtype=torch.bool, device=dev)
+        steps_alive = torch.zeros(n_act, device=dev)
+        act_rate_sum = torch.zeros(n_act, device=dev)
+        jlim_sum = torch.zeros(n_act, device=dev)
+        amp_sum = torch.zeros(n_act, device=dev)
+        pz_sum = torch.zeros(n_act, device=dev)
+        q_tail_sum = torch.zeros(n_act, NUM_J, device=dev)
+        q_tail_cnt = torch.zeros(n_act, device=dev)
+        da_sum = torch.zeros(n_act, device=dev)
+        db_sum = torch.zeros(n_act, device=dev)
+        post_ret = torch.zeros(n_act, device=dev)
+        post_steps = torch.zeros(n_act, device=dev)
+        post_alive_b = torch.ones(n_act, dtype=torch.bool, device=dev)
+
+        hist = None
+        S_prev = None
+        bp_prev = None
+        tail_start = max(0, T - min(50, T // 2))
+        do_rec = record_limit > 0 and c0 == 0
+        rec_n = min(record_limit, n_act) if do_rec else 0
+
+        for t in range(T):
+            S_full = env.state()
+            o_full = mdp.obs(S_full, env.a_prev, env.xi)
+            hist = o_full.unsqueeze(1).repeat(1, hist_len, 1) if hist is None else torch.cat((hist[:, 1:], o_full.unsqueeze(1)), 1)
+
+            z_step = torch.zeros(env.N, z_seq.shape[-1], device=dev, dtype=z_seq.dtype)
+            z_step[:n_act] = z_seq[t, c0:c1]
+            if n_act < env.N:
+                z_step[n_act:] = z_seq[t, c0]
+            a_full = pi.decode(hist, z_step)
+            a_prev_act = env.a_prev[:n_act].clone()
+
+            if do_rec:
+                rec_root_p.append(S_full[0][:rec_n].cpu())
+                rec_root_quat.append(mat_to_quat(S_full[1][:rec_n]).cpu())
+                rec_q.append(S_full[4][:rec_n, :NUM_J].cpu())
+                f_rec = eval_f_b[t, c0 : c0 + rec_n].cpu() if eval_f_b is not None else env.f[:rec_n].cpu()
+                rec_f.append(f_rec)
+                rec_alive.append(alive[:rec_n].cpu())
+
+            if amp_disc is not None:
+                S_prev = tuple(x[:n_act] for x in S_full)
+                bp_prev = _sim_tracked_bodies(env, tracked_ids, n_act)[0]
+
+            env.step(a_full)
+            env.f = torch.minimum(env.f, motion.clip_end[motion.clip_id[env.f]] - 1)
+
+            S1_full = env.state()
+            S1 = tuple(x[:n_act] for x in S1_full)
+            tb1 = _sim_tracked_bodies(env, tracked_ids, n_act)
+            a_act = a_full[:n_act]
+
+            phys_fail = mdp.mix_hard_termination(S1, min_height=min_height)
+            alive_f = alive.float()
+            steps_alive += alive_f
+            act_rate_sum += alive_f * ((a_act - a_prev_act) ** 2).sum(-1)
+            q_act = S1[4][..., :NUM_J]
+            jlim_sum += alive_f * (torch.relu(q_act - mdp.soft_hi) + torch.relu(mdp.soft_lo - q_act)).sum(-1)
+            pz_sum += alive_f * S1[0][..., 2]
+
+            if amp_disc is not None and S_prev is not None and bp_prev is not None:
+                x_tr = amp_transition_features(S_prev, bp_prev, S1, tb1[0], heading_mode=heading_mode)
+                amp_sum += alive_f * amp_disc.style_reward(x_tr)
+
+            if t >= tail_start:
+                q_tail_sum += alive_f[:, None] * q_act
+                q_tail_cnt += alive_f
+                if eval_f_a is not None:
+                    da_sum += alive_f * torch.linalg.norm(q_act - motion.q[eval_f_a[t, c0:c1]], dim=-1)
+                if eval_f_b is not None:
+                    db_sum += alive_f * torch.linalg.norm(q_act - motion.q[eval_f_b[t, c0:c1]], dim=-1)
+
+            if post_b_start is not None and eval_f_b is not None and t >= post_b_start:
+                fb_t = eval_f_b[t, c0:c1]
+                r_hi, _, _ = compute_fused_rewards_and_errors(mdp, motion, S1, tb1, fb_t, a_act, a_prev_act, heading_mode)
+                b_fail = mdp.termination(S1, fb_t)
+                post_alive_b &= (~b_fail) & alive
+                post_ret += torch.where(alive, r_hi, 0.0)
+                post_steps += alive_f
+
+            alive &= ~phys_fail
+
+        denom = steps_alive.clamp(min=1.0)
+        surv_all[c0:c1] = alive.cpu().numpy()
+        alive_steps_all[c0:c1] = steps_alive.cpu().numpy()
+        act_rate_all[c0:c1] = (act_rate_sum / denom).cpu().numpy()
+        jlim_all[c0:c1] = (jlim_sum / denom).cpu().numpy()
+        mean_pz_all[c0:c1] = (pz_sum / denom).cpu().numpy()
+        if amp_disc is not None:
+            amp_score_all[c0:c1] = (amp_sum / denom).cpu().numpy()
+        t_denom = q_tail_cnt.clamp(min=1.0)
+        q_steady_all[c0:c1] = (q_tail_sum / t_denom[:, None]).cpu().numpy()
+        if eval_f_a is not None:
+            d_to_a_all[c0:c1] = (da_sum / t_denom).cpu().numpy()
+        if eval_f_b is not None:
+            d_to_b_all[c0:c1] = (db_sum / t_denom).cpu().numpy()
+        if post_b_start is not None and eval_f_b is not None:
+            n_post = max(1, T - post_b_start)
+            post_b_ret_all[c0:c1] = (post_ret / (float(n_post) * MAX_STEP_REWARD)).cpu().numpy()
+            post_b_surv_all[c0:c1] = post_alive_b.float().cpu().numpy()
+
+    res: dict[str, Any] = {
+        "survival_rate": float(surv_all.mean()),
+        "mean_alive_steps": float(alive_steps_all.mean()),
+        "mean_action_rate": float(act_rate_all.mean()),
+        "mean_joint_limit": float(jlim_all.mean()),
+        "mean_root_height_m": float(mean_pz_all.mean()),
+        "q_steady": q_steady_all,
+        "surv_mask": surv_all,
+        "d_to_a": d_to_a_all,
+        "d_to_b": d_to_b_all,
+        "post_b_ret": post_b_ret_all,
+        "post_b_surv": post_b_surv_all,
+    }
+    if amp_disc is not None:
+        res["mean_amp_score"] = float(np.nanmean(amp_score_all))
+    if rec_root_p:
+        res["recorded"] = {
+            "root_p": torch.stack(rec_root_p).numpy(),
+            "root_quat": torch.stack(rec_root_quat).numpy(),
+            "q": torch.stack(rec_q).numpy(),
+            "f": torch.stack(rec_f).numpy(),
+            "alive": torch.stack(rec_alive).numpy(),
+        }
+    return res
+
+
+def _apply_zoh_seq(z_seq: torch.Tensor, hold: int) -> torch.Tensor:
+    if hold <= 1:
+        return z_seq
+    T = z_seq.shape[0]
+    idx = (torch.arange(T, device=z_seq.device) // hold) * hold
+    return z_seq[idx]
+
+
+@torch.no_grad()
+def run_interp_probe_suite(
+    env,
+    pi,
+    motion,
+    mdp,
+    tracked_ids: torch.Tensor,
+    z_ref: torch.Tensor,
+    *,
+    hist_len: int,
+    heading_mode: str,
+    latent_mode: str,
+    num_pairs: int = 16,
+    prior_samples: int = 64,
+    interp_steps: int = 150,
+    min_height: float = 0.10,
+    seed: int = 42,
+    amp_disc=None,
+    record_path: str | None = None,
+) -> dict[str, Any]:
+    """Suite E: SLERP sweep monotonicity, cross-motion SLERP transitions, and sphere prior sampling."""
+    from supermimic.networks import sample_sphere_prior, sphere_slerp
+
+    t0 = time.time()
+    dev = z_ref.device
+    z_dim = z_ref.shape[-1]
+    clip_start_np = motion.clip_start.cpu().numpy()
+    clip_len_np = motion.clip_len.cpu().numpy()
+    pairs = _select_interp_pairs(
+        motion.names, clip_start_np, clip_len_np, num_pairs=num_pairs, min_steps=max(interp_steps, 140), seed=seed
+    )
+    M = len(pairs)
+    f_a0 = torch.tensor([p["start_a"] for p in pairs], dtype=torch.long, device=dev)
+    f_b0 = torch.tensor([p["start_b"] for p in pairs], dtype=torch.long, device=dev)
+    end_a = motion.clip_end[motion.clip_id[f_a0]]
+    end_b = motion.clip_end[motion.clip_id[f_b0]]
+
+    def _interp_z(u, v, alpha):
+        if latent_mode == "sphere":
+            return sphere_slerp(u, v, alpha)
+        return (1.0 - alpha) * u + alpha * v
+
+    rec_clips: list[tuple[str, dict[str, np.ndarray]]] = []
+
+    # ---- E1: Pairwise SLERP Sweep ----
+    alphas = (0.0, 0.25, 0.5, 0.75, 1.0)
+    ts = torch.arange(interp_steps, device=dev).unsqueeze(1)
+    f_a_seq = torch.minimum(f_a0.unsqueeze(0) + ts, end_a.unsqueeze(0))
+    f_b_seq = torch.minimum(f_b0.unsqueeze(0) + ts, end_b.unsqueeze(0))
+    z_a_seq = z_ref[f_a_seq]
+    z_b_seq = z_ref[f_b_seq]
+
+    slerp_sweep: dict[str, Any] = {}
+    for hold in (1, 4):
+        rows = []
+        delta_ab_mat = np.zeros((len(alphas), M), dtype=np.float64)
+        for ai, alpha in enumerate(alphas):
+            z_seq = _apply_zoh_seq(_interp_z(z_a_seq, z_b_seq, alpha), hold)
+            rec_n = 4 if (record_path and hold == 4 and abs(alpha - 0.5) < 1e-6) else 0
+            out = _run_interp_batch(
+                env, pi, motion, mdp, tracked_ids, f_a0, z_seq,
+                hist_len=hist_len, heading_mode=heading_mode, min_height=min_height,
+                amp_disc=amp_disc, eval_f_a=f_a_seq, eval_f_b=f_b_seq, record_limit=rec_n,
+            )
+            delta_ab_mat[ai] = out["d_to_a"] - out["d_to_b"]
+            row = {
+                "alpha": float(alpha),
+                "survival_rate": round(out["survival_rate"], 4),
+                "mean_alive_steps": round(out["mean_alive_steps"], 2),
+                "mean_action_rate": round(out["mean_action_rate"], 4),
+                "mean_joint_limit": round(out["mean_joint_limit"], 5),
+                "mean_d_to_a": round(float(np.nanmean(out["d_to_a"])), 4),
+                "mean_d_to_b": round(float(np.nanmean(out["d_to_b"])), 4),
+            }
+            if "mean_amp_score" in out:
+                row["mean_amp_score"] = round(out["mean_amp_score"], 4)
+            rows.append(row)
+            if "recorded" in out:
+                for k in range(rec_n):
+                    lbl = f"E1_slerp05_h4_{pairs[k]['name_a']}_to_{pairs[k]['name_b']}"
+                    rec_clips.append((lbl, {kk: vv[:, k] for kk, vv in out["recorded"].items()}))
+        alpha_arr = np.asarray(alphas, dtype=np.float64)
+        spearmans = [_spearman_rank_corr(alpha_arr, delta_ab_mat[:, j]) for j in range(M)]
+        slerp_sweep[f"hold_{hold}"] = {
+            "per_alpha": rows,
+            "mid_survival_rate": rows[2]["survival_rate"],
+            "semantic_monotonicity_spearman": round(float(np.nanmean(spearmans)), 4),
+        }
+
+    # ---- E2: Cross-Motion SLERP Transitions (A -> B) ----
+    pre_steps, post_steps = 25, 75
+    transitions: dict[str, Any] = {}
+    for ramp_steps in (20, 40):
+        T_tr = pre_steps + ramp_steps + post_steps
+        ts_tr = torch.arange(T_tr, device=dev).unsqueeze(1)
+        fa_tr = torch.minimum(f_a0.unsqueeze(0) + ts_tr, end_a.unsqueeze(0))
+        fb_tr = torch.minimum(f_b0.unsqueeze(0) + ts_tr, end_b.unsqueeze(0))
+        alpha_tr = ((ts_tr.float() - float(pre_steps)) / float(ramp_steps)).clamp(0.0, 1.0)
+        z_raw_tr = _interp_z(z_ref[fa_tr], z_ref[fb_tr], alpha_tr)
+        for hold in (1, 4):
+            z_seq_tr = _apply_zoh_seq(z_raw_tr, hold)
+            rec_n = 4 if (record_path and hold == 4 and ramp_steps == 20) else 0
+            out = _run_interp_batch(
+                env, pi, motion, mdp, tracked_ids, f_a0, z_seq_tr,
+                hist_len=hist_len, heading_mode=heading_mode, min_height=min_height,
+                amp_disc=amp_disc, eval_f_a=fa_tr, eval_f_b=fb_tr,
+                post_b_start=pre_steps + ramp_steps + 25, record_limit=rec_n,
+            )
+            key = f"ramp{ramp_steps}_hold{hold}"
+            entry = {
+                "ramp_s": round(ramp_steps * 0.02, 2),
+                "hold": int(hold),
+                "survival_rate": round(out["survival_rate"], 4),
+                "post_b_hi_return": round(float(np.nanmean(out["post_b_ret"])), 4),
+                "post_b_track_survival": round(float(np.nanmean(out["post_b_surv"])), 4),
+                "mean_action_rate": round(out["mean_action_rate"], 4),
+            }
+            if "mean_amp_score" in out:
+                entry["mean_amp_score"] = round(out["mean_amp_score"], 4)
+            transitions[key] = entry
+            if "recorded" in out:
+                for k in range(rec_n):
+                    lbl = f"E2_trans{ramp_steps}_h4_{pairs[k]['name_a']}_to_{pairs[k]['name_b']}"
+                    rec_clips.append((lbl, {kk: vv[:, k] for kk, vv in out["recorded"].items()}))
+
+    # ---- E3: Sphere Prior Random Sampling ----
+    g_prior = torch.Generator(device=dev).manual_seed(seed + 1337)
+    prior_wins = sample_probe_windows(
+        motion.names, clip_start_np, clip_len_np, num_windows=prior_samples, probe_steps=interp_steps, seed=seed + 313
+    )
+    f_p0 = torch.tensor([w["start_frame"] for w in prior_wins], dtype=torch.long, device=dev)
+    end_p = motion.clip_end[motion.clip_id[f_p0]]
+    ts_p = torch.arange(interp_steps, device=dev).unsqueeze(1)
+    fp_seq = torch.minimum(f_p0.unsqueeze(0) + ts_p, end_p.unsqueeze(0))
+    z_a_p = z_ref[fp_seq]
+
+    def _sample_prior_vecs(n_vecs: int) -> torch.Tensor:
+        if latent_mode == "sphere":
+            return sample_sphere_prior((n_vecs, z_dim), dev, generator=g_prior)
+        return torch.empty((n_vecs, z_dim), device=dev).uniform_(-1.0, 1.0, generator=g_prior)
+
+    # Constant prior: ramp from z_A over 20 steps then hold random z
+    z_rand_const = _sample_prior_vecs(prior_samples).unsqueeze(0).expand(interp_steps, -1, -1)
+    alpha_p_const = (ts_p.float() / 20.0).clamp(0.0, 1.0)
+    z_prior_const = _apply_zoh_seq(_interp_z(z_a_p, z_rand_const, alpha_p_const), 4)
+    out_p_const = _run_interp_batch(
+        env, pi, motion, mdp, tracked_ids, f_p0, z_prior_const,
+        hist_len=hist_len, heading_mode=heading_mode, min_height=min_height,
+        amp_disc=amp_disc, record_limit=4 if record_path else 0,
+    )
+    surv_c = out_p_const["surv_mask"]
+    q_std_const = float(out_p_const["q_steady"][surv_c].std(axis=0).mean()) if surv_c.sum() >= 2 else 0.0
+    if "recorded" in out_p_const:
+        for k in range(min(4, prior_samples)):
+            rec_clips.append((f"E3_prior_const_{k}", {kk: vv[:, k] for kk, vv in out_p_const["recorded"].items()}))
+
+    # Switching prior: jump to a fresh random z every 50 steps (1.0 s)
+    n_seg = max(1, (interp_steps + 49) // 50)
+    z_segs = _sample_prior_vecs(n_seg * prior_samples).view(n_seg, prior_samples, z_dim)
+    seg_idx = (torch.arange(interp_steps, device=dev) // 50).clamp(max=n_seg - 1)
+    z_prior_switch = _apply_zoh_seq(z_segs[seg_idx], 4)
+    out_p_switch = _run_interp_batch(
+        env, pi, motion, mdp, tracked_ids, f_p0, z_prior_switch,
+        hist_len=hist_len, heading_mode=heading_mode, min_height=min_height,
+        amp_disc=amp_disc,
+    )
+    surv_s = out_p_switch["surv_mask"]
+    q_std_switch = float(out_p_switch["q_steady"][surv_s].std(axis=0).mean()) if surv_s.sum() >= 2 else 0.0
+
+    prior_res = {
+        "constant_hold4": {
+            "survival_rate": round(out_p_const["survival_rate"], 4),
+            "mean_alive_steps": round(out_p_const["mean_alive_steps"], 2),
+            "posture_diversity_q_std": round(q_std_const, 4),
+            "mean_action_rate": round(out_p_const["mean_action_rate"], 4),
+            **({"mean_amp_score": round(out_p_const["mean_amp_score"], 4)} if "mean_amp_score" in out_p_const else {}),
+        },
+        "switching_1s_hold4": {
+            "survival_rate": round(out_p_switch["survival_rate"], 4),
+            "mean_alive_steps": round(out_p_switch["mean_alive_steps"], 2),
+            "posture_diversity_q_std": round(q_std_switch, 4),
+            "mean_action_rate": round(out_p_switch["mean_action_rate"], 4),
+            **({"mean_amp_score": round(out_p_switch["mean_amp_score"], 4)} if "mean_amp_score" in out_p_switch else {}),
+        },
+    }
+
+    if record_path and rec_clips:
+        max_T = max(c[1]["root_p"].shape[0] for c in rec_clips)
+        n_c = len(rec_clips)
+        pad_rp = np.zeros((max_T, n_c, 3), dtype=np.float32)
+        pad_rq = np.zeros((max_T, n_c, 4), dtype=np.float32)
+        pad_rq[..., 0] = 1.0
+        pad_q = np.zeros((max_T, n_c, 29), dtype=np.float32)
+        pad_f = np.zeros((max_T, n_c), dtype=np.int64)
+        pad_al = np.zeros((max_T, n_c), dtype=bool)
+        for ci, (_, tr) in enumerate(rec_clips):
+            lt = tr["root_p"].shape[0]
+            pad_rp[:lt, ci] = tr["root_p"]
+            pad_rq[:lt, ci] = tr["root_quat"]
+            pad_q[:lt, ci] = tr["q"]
+            pad_f[:lt, ci] = tr["f"]
+            pad_al[:lt, ci] = tr["alive"]
+        os.makedirs(os.path.dirname(os.path.abspath(record_path)), exist_ok=True)
+        np.savez_compressed(
+            record_path,
+            names=np.array([c[0] for c in rec_clips]),
+            root_p=pad_rp,
+            root_quat=pad_rq,
+            q=pad_q,
+            f=pad_f,
+            alive=pad_al,
+            ref_root_p=motion.root_p.cpu().numpy(),
+            ref_root_R=motion.root_R.cpu().numpy(),
+            ref_q=motion.q.cpu().numpy(),
+            clip_start=motion.clip_start.cpu().numpy(),
+            clip_len=motion.clip_len.cpu().numpy(),
+        )
+
+    return {
+        "config": {
+            "num_pairs": int(M),
+            "prior_samples": int(prior_samples),
+            "interp_steps": int(interp_steps),
+            "min_height": float(min_height),
+            "seed": int(seed),
+            "has_amp_disc": amp_disc is not None,
+        },
+        "slerp_sweep": slerp_sweep,
+        "slerp_transition": transitions,
+        "prior_random": prior_res,
+        "elapsed_s": round(time.time() - t0, 3),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Concise stdout summary table
 # ---------------------------------------------------------------------------
 
@@ -1593,6 +2090,31 @@ def format_stdout_summary(report: dict[str, Any]) -> str:
             f"Temporal dt1={tm['dt1_20ms']['mean']:.4f}, dt4={tm['dt4_80ms']['mean']:.4f} "
             f"(sep/dt4={g['separation_vs_dt4_ratio']:.1f}x)"
         )
+        lines.append("-" * 86)
+
+    if "interp_probe" in report:
+        ip = report["interp_probe"]
+        sw1 = ip["slerp_sweep"]["hold_1"]
+        sw4 = ip["slerp_sweep"]["hold_4"]
+        tr20 = ip["slerp_transition"]["ramp20_hold4"]
+        tr40 = ip["slerp_transition"]["ramp40_hold4"]
+        pr_c = ip["prior_random"]["constant_hold4"]
+        pr_s = ip["prior_random"]["switching_1s_hold4"]
+        lines.append(
+            f"E: Latent Interpolation Probe (pairs={ip['config']['num_pairs']}, prior={ip['config']['prior_samples']})"
+        )
+        lines.append(
+            f"   E1 SLERP@0.5 Surv: 50Hz={100.0 * sw1['mid_survival_rate']:.1f}% (mono={sw1['semantic_monotonicity_spearman']:+.2f}) | "
+            f"12.5Hz={100.0 * sw4['mid_survival_rate']:.1f}% (mono={sw4['semantic_monotonicity_spearman']:+.2f})"
+        )
+        lines.append(
+            f"   E2 Transition A->B (12.5Hz): 0.4s surv={100.0 * tr20['survival_rate']:.1f}% postB_ret={tr20['post_b_hi_return']:.3f} | "
+            f"0.8s surv={100.0 * tr40['survival_rate']:.1f}% postB_ret={tr40['post_b_hi_return']:.3f}"
+        )
+        lines.append(
+            f"   E3 Sphere Prior (12.5Hz): const surv={100.0 * pr_c['survival_rate']:.1f}% q_std={pr_c['posture_diversity_q_std']:.3f} | "
+            f"switch1s surv={100.0 * pr_s['survival_rate']:.1f}% q_std={pr_s['posture_diversity_q_std']:.3f}"
+        )
         lines.append("=" * 86)
 
     return "\n".join(lines)
@@ -1616,7 +2138,7 @@ def _build_base_parser() -> argparse.ArgumentParser:
         "--suite",
         type=str,
         default="all",
-        help="Comma-separated suites: all, online (A), offline (B), margin (C), geometry (D). Example: --suite geometry",
+        help="Comma-separated suites: all, core (A-D), online (A), offline (B), margin (C), geometry (D), interp (E).",
     )
     p.add_argument("--num_probe_windows", type=int, default=64, help="Number of stratified clip windows for Suite C margin probe")
     p.add_argument("--probe_steps", type=int, default=150, help="Rollout length in 50 Hz steps per Suite C window (150 = 3.0 s)")
@@ -1627,6 +2149,11 @@ def _build_base_parser() -> argparse.ArgumentParser:
         default=",".join(f"{d:g}" for d in DEFAULT_MARGINS),
         help="Comma-separated cosine-distance margins for Suite C",
     )
+    p.add_argument("--interp_pairs", type=int, default=16, help="Number of (A, B) clip pairs for Suite E SLERP & transition probe")
+    p.add_argument("--interp_prior_samples", type=int, default=64, help="Number of random sphere samples for Suite E prior probe")
+    p.add_argument("--interp_steps", type=int, default=150, help="Rollout steps for Suite E SLERP sweep & prior probe")
+    p.add_argument("--interp_min_height", type=float, default=0.10, help="Physical safety floor height (m) for Suite E")
+    p.add_argument("--record_interp", type=str, default=None, help="Optional .npz path to save representative Suite E trajectories")
     p.add_argument("--max_sim_envs", type=int, default=256, help="Cap on vectorized simulator envs in the single TrackingSim launch")
     p.add_argument("--geometry_max_pairs", type=int, default=4096, help="Max sampled frames for pairwise cosine distance stats in Suite D")
     p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed for probe sampling & geometry subsampling")
@@ -1668,7 +2195,7 @@ def main(argv: list[str] | None = None) -> None:
     # Pre-parse to determine whether Isaac Lab launcher args are needed (allows --suite geometry without Isaac Lab).
     pre_args, _ = parser.parse_known_args(argv)
     suites = parse_suites(pre_args.suite)
-    needs_sim = any(s in ("online", "offline", "margin") for s in suites)
+    needs_sim = any(s in ("online", "offline", "margin", "interp") for s in suites)
 
     if needs_sim:
         from isaaclab.app import add_launcher_args, launch_simulation
@@ -1721,15 +2248,24 @@ def main(argv: list[str] | None = None) -> None:
     )
     pi = build_policy(ck, meta, dev)
 
-    # Precompute offline z_ref ONCE using reference poses only (reused by Suites B, C, D).
+    # Precompute offline z_ref ONCE using reference poses only (reused by Suites B, C, D, E).
     z_ref = None
-    if any(s in ("offline", "margin", "geometry") for s in suites):
+    if any(s in ("offline", "margin", "geometry", "interp") for s in suites):
         z_ref = precompute_z_ref(
             pi,
             motion,
             latent_mode=meta["latent_mode"],
             decoupled_goal=meta["decoupled_goal"],
         )
+
+    amp_disc = None
+    if "interp" in suites and "amp_disc" in ck:
+        from supermimic.mdp import AMP_TRANS_DIM
+        from supermimic.networks import AMPDiscriminator
+
+        amp_disc = AMPDiscriminator(AMP_TRANS_DIM).to(dev)
+        amp_disc.load_state_dict(ck["amp_disc"])
+        amp_disc.eval()
 
     fam_counts = Counter(parse_action_family(n) for n in motion.names)
     report: dict[str, Any] = {
@@ -1776,6 +2312,7 @@ def main(argv: list[str] | None = None) -> None:
         req_envs = max(
             n_clips if ("online" in suites or "offline" in suites) else 1,
             args.num_probe_windows if "margin" in suites else 1,
+            max(args.interp_pairs, args.interp_prior_samples) if "interp" in suites else 1,
         )
         num_envs = max(1, min(req_envs, int(args.max_sim_envs)))
 
@@ -1859,6 +2396,27 @@ def main(argv: list[str] | None = None) -> None:
                     probe_steps=args.probe_steps,
                     probe_hold=args.probe_hold,
                     seed=args.seed,
+                )
+
+            if "interp" in suites:
+                assert z_ref is not None
+                report["interp_probe"] = run_interp_probe_suite(
+                    env,
+                    pi,
+                    motion,
+                    mdp_native,
+                    tracked_ids,
+                    z_ref,
+                    hist_len=meta["hist"],
+                    heading_mode=meta["heading_mode"],
+                    latent_mode=meta["latent_mode"],
+                    num_pairs=args.interp_pairs,
+                    prior_samples=args.interp_prior_samples,
+                    interp_steps=args.interp_steps,
+                    min_height=args.interp_min_height,
+                    seed=args.seed,
+                    amp_disc=amp_disc,
+                    record_path=args.record_interp,
                 )
 
     out_path = _resolve_out_path(args.out)

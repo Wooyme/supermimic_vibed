@@ -198,6 +198,60 @@ def perturb_sphere_geodesic(
     return F.normalize(cos_t * u_hat + sin_t * v, dim=-1, eps=1e-6)
 
 
+def sphere_slerp(u: torch.Tensor, v: torch.Tensor, alpha: torch.Tensor | float) -> torch.Tensor:
+    """Spherical linear interpolation on S^{D-1} without antipodal sign flipping.
+
+    Unlike unit quaternions, ``z`` and ``-z`` represent distinct latent skills on S^{D-1}, so
+    negative dot products traverse the true geodesic arc in ``(pi/2, pi]``. Safely handles both
+    near-collinear (``dot -> +1``) and near-antipodal (``dot -> -1``) pairs with finite gradients.
+
+    Args:
+        u, v: ``(..., D)`` vectors (normalized internally to unit length).
+        alpha: interpolation weight in ``[0, 1]`` (float or tensor broadcastable to ``u.shape[:-1]``).
+
+    Returns:
+        Unit vectors of shape ``(..., D)`` on S^{D-1}.
+    """
+    u_hat = F.normalize(u, dim=-1, eps=1e-6)
+    v_hat = F.normalize(v, dim=-1, eps=1e-6)
+    if isinstance(alpha, torch.Tensor):
+        a = alpha.to(device=u_hat.device, dtype=u_hat.dtype)
+    else:
+        a = torch.tensor(float(alpha), device=u_hat.device, dtype=u_hat.dtype)
+    while a.ndim < u_hat.ndim:
+        a = a.unsqueeze(-1)
+    dot = (u_hat * v_hat).sum(-1, keepdim=True)
+    # Clamp strictly inside (-1, 1) before acos so backward never sees 1/sqrt(0).
+    dot_c = dot.clamp(-1.0 + 1e-5, 1.0 - 1e-5)
+    theta = torch.acos(dot_c)
+    sin_t = torch.sin(theta).clamp(min=1e-5)
+    general = (torch.sin((1.0 - a) * theta) * u_hat + torch.sin(a * theta) * v_hat) / sin_t
+    linear = (1.0 - a) * u_hat + a * v_hat
+    # Deterministic orthogonal tangent for near-antipodal pairs (dot -> -1).
+    min_idx = u_hat.abs().argmin(dim=-1, keepdim=True)
+    basis = torch.zeros_like(u_hat).scatter_(-1, min_idx, 1.0)
+    t_perp = F.normalize(basis - (basis * u_hat).sum(-1, keepdim=True) * u_hat, dim=-1, eps=1e-6)
+    antipodal = torch.cos(a * math.pi) * u_hat + torch.sin(a * math.pi) * t_perp
+    near_same = dot > (1.0 - 1e-4)
+    near_opp = dot < (-1.0 + 1e-4)
+    out = torch.where(near_same, linear, torch.where(near_opp, antipodal, general))
+    return F.normalize(out, dim=-1, eps=1e-6)
+
+
+def sample_sphere_prior(
+    shape: tuple[int, ...],
+    device: torch.device | str,
+    dtype: torch.dtype = torch.float32,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Sample uniformly from the unit hypersphere S^{D-1} where ``D = shape[-1]``."""
+    if generator is None:
+        z = torch.randn(shape, device=device, dtype=dtype)
+    else:
+        z = torch.randn(shape, device=device, dtype=dtype, generator=generator)
+    return F.normalize(z, dim=-1, eps=1e-6)
+
+
 def spherical_uniformity_loss(u: torch.Tensor, t: float = 2.0, max_samples: int = 512) -> torch.Tensor:
     """Wang & Isola (2020) spherical uniformity loss: ``log mean_{i!=j} exp(-t * ||u_i - u_j||^2)``."""
     u = u.reshape(-1, u.shape[-1])
@@ -318,3 +372,86 @@ class Critic(nn.Module):
 
     def forward(self, x):
         return run_mlp(self.net, self.norm(x)).squeeze(-1)
+
+
+class MixCritic(nn.Module):
+    """Reference-free latent-conditioned critic ``V_mix(s_inv, xi_n, z)`` for mixup rollouts."""
+
+    def __init__(self, in_dim: int):
+        super().__init__()
+        self.net = mlp(in_dim, [256, 128], 1)
+        self.norm = RunningNorm(in_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return run_mlp(self.net, self.norm(x)).squeeze(-1)
+
+
+class AMPDiscriminator(nn.Module):
+    """Differentiable LSGAN style discriminator ``D(phi(s_t, s_{t+1}))`` with R1 gradient penalty.
+
+    Uses smooth LayerNorm + GELU activations so first-order gradients flow cleanly through
+    World Model BPTT rollouts and second-order R1 gradient penalties remain well-conditioned.
+    """
+
+    def __init__(self, in_dim: int, hidden: tuple[int, ...] = (1024, 512)):
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.in_norm = RunningNorm(self.in_dim)
+        self.net = mlp(self.in_dim, list(hidden), 1)
+
+    def forward_normed(self, x_n: torch.Tensor, use_amp: bool = True) -> torch.Tensor:
+        if use_amp:
+            return run_mlp(self.net, x_n).squeeze(-1)
+        return self.net(x_n).squeeze(-1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.forward_normed(self.in_norm(x), use_amp=True)
+
+    def style_reward(self, x: torch.Tensor) -> torch.Tensor:
+        """BPTT-friendly style reward peaking at ``1.0`` when ``D(x) == 1``.
+
+        Matches standard AMP ``1 - 0.25 * (D - 1)^2`` on ``D in [-1, 3]`` while keeping a mild
+        ``0.1x`` slope below ``0`` so off-manifold mixup rollouts (``D < -1``) never hit a
+        zero-gradient dead zone during BPTT.
+        """
+        d = self.forward(x)
+        raw = 1.0 - 0.25 * (d - 1.0).pow(2)
+        return F.leaky_relu(raw, negative_slope=0.1)
+
+    def compute_loss(
+        self,
+        x_real: torch.Tensor,
+        x_fake: torch.Tensor,
+        gp_weight: float = 5.0,
+        logit_reg: float = 0.01,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """LSGAN loss (real -> +1, fake -> -1) + R1 gradient penalty on normalized real inputs."""
+        x_real_n = self.in_norm(x_real.detach()).detach().float()
+        x_fake_n = self.in_norm(x_fake.detach()).detach().float()
+        if gp_weight > 0.0:
+            x_real_n = x_real_n.requires_grad_(True)
+        d_real = self.forward_normed(x_real_n, use_amp=False)
+        d_fake = self.forward_normed(x_fake_n, use_amp=False)
+        loss_real = 0.5 * (d_real - 1.0).pow(2).mean()
+        loss_fake = 0.5 * (d_fake + 1.0).pow(2).mean()
+        if gp_weight > 0.0:
+            grad = torch.autograd.grad(
+                outputs=d_real.sum(),
+                inputs=x_real_n,
+                create_graph=True,
+                only_inputs=True,
+            )[0]
+            gp = grad.pow(2).sum(-1).mean()
+        else:
+            gp = d_real.new_zeros(())
+        logit_w = self.net[-1].weight
+        w_reg = logit_w.pow(2).sum()
+        total = loss_real + loss_fake + float(gp_weight) * gp + float(logit_reg) * w_reg
+        stats = {
+            "d_real": d_real.detach().mean(),
+            "d_fake": d_fake.detach().mean(),
+            "gp": gp.detach(),
+            "loss_real": loss_real.detach(),
+            "loss_fake": loss_fake.detach(),
+        }
+        return total, stats

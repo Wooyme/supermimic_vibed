@@ -109,6 +109,9 @@ class MotionLib:
             s = bin_start[b]
             e = min(s + BIN_FRAMES, int(self.clip_end[c]) + 1)
             self.frame_bin[s:e] = b
+        all_f = torch.arange(self.num_frames, device=device)
+        self.valid_trans_frames = all_f[all_f < self.clip_end[self.clip_id]]
+        self._horizon_valid_cache: dict[int, torch.Tensor] = {}
 
     @staticmethod
     def from_dir(
@@ -227,6 +230,71 @@ class MotionLib:
 
     def ref_state(self, f: torch.Tensor):
         return self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.qd[f]
+
+    def sample_amp_transitions(self, B: int, generator: torch.Generator | None = None) -> torch.Tensor:
+        """Sample ``B`` intra-clip consecutive expert transitions ``[phi(f), phi(f+1)]`` of shape ``(B, 220)``."""
+        from .mdp import amp_transition_features
+
+        valid = getattr(self, "valid_trans_frames", None)
+        if valid is None:
+            all_f = torch.arange(self.num_frames, device=self.root_p.device)
+            valid = all_f[all_f < self.clip_end[self.clip_id]]
+            self.valid_trans_frames = valid
+        if valid.numel() == 0:
+            raise ValueError("MotionLib has no valid consecutive frame pairs for AMP transitions")
+        if generator is None:
+            idx = torch.randint(0, valid.numel(), (B,), device=valid.device)
+        else:
+            idx = torch.randint(0, valid.numel(), (B,), device=valid.device, generator=generator)
+        f0 = valid[idx]
+        f1 = f0 + 1
+        return amp_transition_features(
+            self.ref_state(f0),
+            self.body_p[f0],
+            self.ref_state(f1),
+            self.body_p[f1],
+            heading_mode=self.heading_mode,
+        )
+
+    def sample_valid_horizon_frames(
+        self,
+        B: int,
+        horizon: int,
+        exclude_clip: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Sample ``B`` frame indices ``f`` satisfying ``f + horizon <= clip_end[clip_id[f]]``.
+
+        When ``exclude_clip`` is provided and the library has >1 eligible clip, prefers frames
+        from a different clip than ``exclude_clip`` (falling back gracefully if a single clip).
+        """
+        cache = getattr(self, "_horizon_valid_cache", None)
+        if cache is None:
+            cache = {}
+            self._horizon_valid_cache = cache
+        valid = cache.get(int(horizon))
+        if valid is None:
+            all_f = torch.arange(self.num_frames, device=self.root_p.device)
+            valid = all_f[all_f + int(horizon) <= self.clip_end[self.clip_id]]
+            if valid.numel() == 0:
+                valid = all_f[all_f < self.clip_end[self.clip_id]]
+            cache[int(horizon)] = valid
+        if valid.numel() == 0:
+            raise ValueError("MotionLib has no valid frames")
+        if generator is None:
+            idx = torch.randint(0, valid.numel(), (B,), device=valid.device)
+        else:
+            idx = torch.randint(0, valid.numel(), (B,), device=valid.device, generator=generator)
+        f = valid[idx]
+        if exclude_clip is not None and len(self.names) > 1:
+            same = self.clip_id[f] == exclude_clip
+            if same.any():
+                if generator is None:
+                    idx2 = torch.randint(0, valid.numel(), (B,), device=valid.device)
+                else:
+                    idx2 = torch.randint(0, valid.numel(), (B,), device=valid.device, generator=generator)
+                f = torch.where(same, valid[idx2], f)
+        return f
 
 
 def _gradient(x: torch.Tensor, dt: float) -> torch.Tensor:

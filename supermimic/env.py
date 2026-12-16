@@ -63,7 +63,8 @@ class TrackingSim:
     """
 
     def __init__(self, sim_cfg, num_envs: int, motion: MotionLib, mdp: MDP, gamma: float = 0.99, eval_mode: bool = False,
-                 max_episode_steps: int = 500, reset_noise: bool = True, randomize_head_shell: bool = True):
+                 max_episode_steps: int = 500, reset_noise: bool = True, randomize_head_shell: bool = True,
+                 sim_mix_frac: float = 0.0, mix_min_height: float = 0.10):
         self.device = sim_cfg.device
         self.sim = SimulationContext(sim_cfg)
         self.robot_name = mdp.kin.robot_name
@@ -137,6 +138,11 @@ class TrackingSim:
         self.bin_w_avg = torch.full((motion.num_bins,), 1.0 / motion.num_bins, device=dev)
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.failed_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
+        self.mix_min_height = float(mix_min_height)
+        self.n_mix_envs = 0 if eval_mode else min(self.N - 1 if self.N > 1 else 0, max(0, int(round(self.N * float(sim_mix_frac)))))
+        self.is_mix_env = torch.zeros(self.N, dtype=torch.bool, device=dev)
+        if self.n_mix_envs > 0:
+            self.is_mix_env[self.N - self.n_mix_envs :] = True
         self.reset(torch.arange(self.N, device=dev))
 
     # ------------------------------------------------------------------ friction
@@ -283,19 +289,29 @@ class TrackingSim:
         self.scene.update(CONTROL_DT)
         S1 = self.state()
         f1 = f + 1
-        r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
-        term = self.mdp.termination(S1, f1)
         clip_end = self.motion.clip_end[self.motion.clip_id[f]]
-        timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
+        f1_safe = torch.minimum(f1, clip_end)
+        r, terms = self.mdp.reward(S1, f1_safe, a, a_prev, terms=True)
+        term_track = self.mdp.termination(S1, f1_safe)
+        timeout_track = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
+        if self.n_mix_envs > 0:
+            term_mix = self.mdp.mix_hard_termination(S1, min_height=self.mix_min_height)
+            timeout_mix = (ep_step + 1) >= self.max_episode_steps
+            term = torch.where(self.is_mix_env, term_mix, term_track)
+            timeout = torch.where(self.is_mix_env, timeout_mix, timeout_track)
+        else:
+            term = term_track
+            timeout = timeout_track
         done = term | timeout
         out = {
             "s": flatten_state(S), "a": a.clone(), "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r,
             "term": term, "done": done, "ep_step": ep_step, "xi": xi, "terms": terms,
+            "is_mix": self.is_mix_env.clone(),
         }  # fmt: skip
         # bookkeeping
         self.ep_disc_ret += (self.gamma ** ep_step.float()) * r
         self.ep_ret += r
-        self.f = f1
+        self.f = f1_safe if self.n_mix_envs > 0 else f1
         self.ep_step = ep_step + 1
         self.a_prev = a.clone()
         if self.eval_mode:
@@ -304,13 +320,32 @@ class TrackingSim:
             return out
         ids = done.nonzero(as_tuple=False).squeeze(-1)
         if len(ids) > 0:
-            # bin return estimate; truncated episodes bootstrap with their mean reward
-            T = self.ep_step[ids].float()
-            boot = torch.where(term[ids], 0.0, (self.gamma**T) * (self.ep_ret[ids] / T) / (1 - self.gamma))
-            G = self.ep_disc_ret[ids] + boot
-            b = self.start_bin[ids]
-            update_bin_returns(self.bin_G, b, G)
-            out["ep_len"] = T
-            out["ep_ret_norm"] = self.ep_ret[ids] / (T * MAX_STEP_REWARD)
+            if self.n_mix_envs > 0:
+                mix_mask = self.is_mix_env[ids]
+                track_ids = ids[~mix_mask]
+                mix_ids = ids[mix_mask]
+                if len(track_ids) > 0:
+                    T = self.ep_step[track_ids].float()
+                    boot = torch.where(term[track_ids], 0.0, (self.gamma**T) * (self.ep_ret[track_ids] / T) / (1 - self.gamma))
+                    G = self.ep_disc_ret[track_ids] + boot
+                    b = self.start_bin[track_ids]
+                    update_bin_returns(self.bin_G, b, G)
+                    out["ep_len"] = T
+                    out["ep_ret_norm"] = self.ep_ret[track_ids] / (T * MAX_STEP_REWARD)
+                    out["track_term"] = term[track_ids]
+                    out["track_done"] = done[track_ids]
+                if len(mix_ids) > 0:
+                    out["mix_ep_len"] = self.ep_step[mix_ids].float()
+                    out["mix_term"] = term[mix_ids]
+                    out["mix_done"] = done[mix_ids]
+            else:
+                # bin return estimate; truncated episodes bootstrap with their mean reward
+                T = self.ep_step[ids].float()
+                boot = torch.where(term[ids], 0.0, (self.gamma**T) * (self.ep_ret[ids] / T) / (1 - self.gamma))
+                G = self.ep_disc_ret[ids] + boot
+                b = self.start_bin[ids]
+                update_bin_returns(self.bin_G, b, G)
+                out["ep_len"] = T
+                out["ep_ret_norm"] = self.ep_ret[ids] / (T * MAX_STEP_REWARD)
             self.reset(ids)
         return out
