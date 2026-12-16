@@ -10,9 +10,10 @@ from dataclasses import dataclass
 
 import torch
 
-from .dimensions import STATE_DIM, XI_DIM
+from .dimensions import STATE_DIM, XI_DIM, inv_dim_for
+from .head_shell import HEAD_SHELL_DR_DIM, normalize_head_shell_xi
 from .kinematics import G1Kinematics
-from .motion import CONTROL_DT, MotionLib
+from .motion import CONTROL_DT, WM_GOAL_DIM, MotionLib
 from .rotations import mat_to_6d, quat_to_mat, mat_to_quat, rot_angle_sq, yaw_mat
 
 OBS_DIM = 29 + 29 + 3 + 3 + 29
@@ -53,14 +54,22 @@ def flatten_state(S) -> torch.Tensor:
     return torch.cat((p, mat_to_quat(R), v, w, q, qd), -1)
 
 
-def unflatten_state(x: torch.Tensor):
-    return x[..., 0:3], quat_to_mat(x[..., 3:7]), x[..., 7:10], x[..., 10:13], x[..., 13:42], x[..., 42:71]
+def unflatten_state(x: torch.Tensor, num_passive: int = 0):
+    nj = NUM_J + int(num_passive)
+    return (
+        x[..., 0:3],
+        quat_to_mat(x[..., 3:7]),
+        x[..., 7:10],
+        x[..., 10:13],
+        x[..., 13 : 13 + nj],
+        x[..., 13 + nj : 13 + 2 * nj],
+    )
 
 
-def invariant_features(S) -> torch.Tensor:
+def invariant_features(S, heading_mode: str = "pelvis_x") -> torch.Tensor:
     """Heading- and position-invariant state features: height, tilt (6D), body-frame velocities, joints."""
     p, R, v, w, q, qd = S
-    H = yaw_mat(R)
+    H = yaw_mat(R, mode=heading_mode)
     Rt = R.transpose(-1, -2)
     return torch.cat(
         (
@@ -79,8 +88,22 @@ INV_DIM = 1 + 6 + 3 + 3 + 29 + 29
 
 
 class MDP:
-    def __init__(self, kin: G1Kinematics, motion: MotionLib, default_q: torch.Tensor, cfg: RewardCfg = RewardCfg()):
+    def __init__(
+        self,
+        kin: G1Kinematics,
+        motion: MotionLib,
+        default_q: torch.Tensor,
+        cfg: RewardCfg = RewardCfg(),
+        heading_mode: str | None = None,
+        heading_invariant_reward: bool | None = None,
+    ):
         self.kin, self.motion, self.cfg = kin, motion, cfg
+        self.heading_mode = motion.heading_mode if heading_mode is None else heading_mode
+        if self.heading_mode not in ("pelvis_x", "pelvis_y"):
+            raise ValueError(f"Unsupported heading_mode: {self.heading_mode!r}")
+        self.heading_invariant_reward = (
+            bool(motion.decoupled_goal) if heading_invariant_reward is None else bool(heading_invariant_reward)
+        )
         self.default_q = default_q
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
         self.soft_lo, self.soft_hi = mid - half * cfg.soft_limit_factor, mid + half * cfg.soft_limit_factor
@@ -88,14 +111,21 @@ class MDP:
         self.obs_noise = OBS_NOISE.to(dev)
         self.obs_scale = OBS_SCALE.to(dev)
 
+    def _yaw_delta(self, R: torch.Tensor, rR: torch.Tensor) -> torch.Tensor:
+        """Pure-yaw rotation aligning reference heading frame to robot heading frame."""
+        if self.heading_invariant_reward or self.heading_mode != "pelvis_x":
+            return yaw_mat(R, mode=self.heading_mode) @ yaw_mat(rR, mode=self.heading_mode).transpose(-1, -2)
+        return yaw_mat(R @ rR.transpose(-1, -2), mode="pelvis_x")
+
     # ---------------- observation ----------------
     def obs(self, S, a_prev, xi) -> torch.Tensor:
-        """Noise-free proprioceptive observation (the reference-relative orientation lives in the goal)."""
+        """Noise-free unprivileged proprioceptive observation (active 29 joints only)."""
         p, R, v, w, q, qd = S
+        q_act, qd_act = q[..., :NUM_J], qd[..., :NUM_J]
         Rt = R.transpose(-1, -2)
         dq0 = xi[..., 1:30]
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
-        return torch.cat((q - self.default_q - dq0, qd, (Rt @ w.unsqueeze(-1)).squeeze(-1), g_b, a_prev), -1)
+        return torch.cat((q_act - self.default_q - dq0, qd_act, (Rt @ w.unsqueeze(-1)).squeeze(-1), g_b, a_prev), -1)
 
     def add_noise(self, o: torch.Tensor) -> torch.Tensor:
         return o + (2 * torch.rand_like(o) - 1) * self.obs_noise
@@ -105,19 +135,34 @@ class MDP:
         """Per-step reward (already multiplied by dt) comparing S with reference frame f."""
         c, m = self.cfg, self.motion
         p, R, v, w, q, qd = S
-        bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
+        q_act, qd_act = q[..., :NUM_J], qd[..., :NUM_J]
+        bp, bR, bv, bw = self.kin.forward(p, R, v, w, q_act, qd_act)
         rp, rR = m.root_p[f], m.root_R[f]
         # reference bodies re-anchored to the robot's root (xy + yaw), as in BeyondMimic
-        dR = yaw_mat(R @ rR.transpose(-1, -2))
-        anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
-        ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (m.body_p[f] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
-        ref_bR = dR.unsqueeze(-3) @ m.body_R[f]
-        e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
-        e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
-        e_lv = ((m.body_v[f] - bv) ** 2).sum(-1).mean(-1)
-        e_av = ((m.body_w[f] - bw) ** 2).sum(-1).mean(-1)
-        e_rp = ((rp - p) ** 2).sum(-1)
-        e_ro = rot_angle_sq(rR, R)
+        dR = self._yaw_delta(R, rR)
+        dR_b = dR.unsqueeze(-3)
+        if self.heading_invariant_reward:
+            dz = torch.cat((torch.zeros_like(p[..., :2]), rp[..., 2:3] - p[..., 2:3]), -1)
+            rel_ref_bp = (dR_b @ (m.body_p[f] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1)
+            e_pos = ((dz.unsqueeze(-2) + rel_ref_bp - (bp - p.unsqueeze(-2))) ** 2).sum(-1).mean(-1)
+            ref_bR = dR_b @ m.body_R[f]
+            e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
+            ref_bv = (dR_b @ m.body_v[f].unsqueeze(-1)).squeeze(-1)
+            ref_bw = (dR_b @ m.body_w[f].unsqueeze(-1)).squeeze(-1)
+            e_lv = ((ref_bv - bv) ** 2).sum(-1).mean(-1)
+            e_av = ((ref_bw - bw) ** 2).sum(-1).mean(-1)
+            e_rp = (rp[..., 2] - p[..., 2]) ** 2
+            e_ro = rot_angle_sq(dR @ rR, R)
+        else:
+            anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
+            ref_bp = anchor.unsqueeze(-2) + ((dR_b @ (m.body_p[f] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
+            ref_bR = dR_b @ m.body_R[f]
+            e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
+            e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
+            e_lv = ((m.body_v[f] - bv) ** 2).sum(-1).mean(-1)
+            e_av = ((m.body_w[f] - bw) ** 2).sum(-1).mean(-1)
+            e_rp = ((rp - p) ** 2).sum(-1)
+            e_ro = rot_angle_sq(rR, R)
         r_track = (
             torch.exp(-e_pos / c.body_pos_std**2)
             + torch.exp(-e_ori / c.body_ori_std**2)
@@ -127,7 +172,7 @@ class MDP:
             + 0.5 * torch.exp(-e_ro / c.root_ori_std**2)
         )
         r_rate = ((a - a_prev) ** 2).sum(-1)
-        r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
+        r_lim = (torch.relu(q_act - self.soft_hi) + torch.relu(self.soft_lo - q_act)).sum(-1)
         r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
         if terms:
             return r, {
@@ -157,22 +202,38 @@ class MDP:
         return 1 - alive
 
     def critic_features(self, S, f, xi_n, wm_goal) -> torch.Tensor:
-        """Critic input: invariant state, robot-vs-reference errors, sim context, and the privileged goal."""
+        """Critic input: invariant state (including passive flex joints), tracking errors, sim context, and privileged goal."""
         m = self.motion
         p, R, v, w, q, qd = S
-        Ht = yaw_mat(R).transpose(-1, -2)
+        q_act, qd_act = q[..., :NUM_J], qd[..., :NUM_J]
+        Ht = yaw_mat(R, mode=self.heading_mode).transpose(-1, -2)
         rp, rR = m.root_p[f], m.root_R[f]
-        bp = self.kin.forward(p, R, v, w, q, qd)[0]
-        dR = yaw_mat(R @ rR.transpose(-1, -2))
-        anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
-        ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (m.body_p[f] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
-        e_body = (Ht.unsqueeze(-3) @ (ref_bp - bp).unsqueeze(-1)).squeeze(-1).flatten(-2)
-        e_root = (Ht @ (rp - p).unsqueeze(-1)).squeeze(-1)
-        return torch.cat((invariant_features(S), m.q[f] - q, e_body, e_root, xi_n, wm_goal), -1)
+        bp = self.kin.forward(p, R, v, w, q_act, qd_act)[0]
+        dR = self._yaw_delta(R, rR)
+        if self.heading_invariant_reward:
+            dz = torch.cat((torch.zeros_like(p[..., :2]), rp[..., 2:3] - p[..., 2:3]), -1)
+            rel_ref_bp = (dR.unsqueeze(-3) @ (m.body_p[f] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1)
+            e_body = (Ht.unsqueeze(-3) @ (dz.unsqueeze(-2) + rel_ref_bp - (bp - p.unsqueeze(-2))).unsqueeze(-1)).squeeze(-1).flatten(-2)
+            e_root = dz
+        else:
+            anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
+            ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (m.body_p[f] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
+            e_body = (Ht.unsqueeze(-3) @ (ref_bp - bp).unsqueeze(-1)).squeeze(-1).flatten(-2)
+            e_root = (Ht @ (rp - p).unsqueeze(-1)).squeeze(-1)
+        return torch.cat((invariant_features(S, heading_mode=self.heading_mode), m.q[f] - q_act, e_body, e_root, xi_n, wm_goal), -1)
 
 
-CRITIC_EXTRA = 29 + 14 * 3 + 3 + XI_DIM  # plus INV_DIM and WM_GOAL_DIM
+CRITIC_EXTRA = 29 + 14 * 3 + 3 + XI_DIM  # plus INV_DIM and WM_GOAL_DIM (legacy g1/h180)
+
+
+def critic_in_dim(num_passive: int = 0, xi_dim: int = XI_DIM, wm_goal_dim: int = WM_GOAL_DIM) -> int:
+    return inv_dim_for(num_passive) + 29 + 14 * 3 + 3 + int(xi_dim) + int(wm_goal_dim)
 
 
 def normalize_xi(xi: torch.Tensor) -> torch.Tensor:
-    return torch.cat(((xi[..., :1] - 0.75) / 0.45, xi[..., 1:30] / 0.01, xi[..., 30:33] / 0.05), -1)
+    base = torch.cat(((xi[..., :1] - 0.75) / 0.45, xi[..., 1:30] / 0.01, xi[..., 30:33] / 0.05), -1)
+    if xi.shape[-1] == 33:
+        return base
+    if xi.shape[-1] == 33 + HEAD_SHELL_DR_DIM:
+        return torch.cat((base, normalize_head_shell_xi(xi[..., 33 : 33 + HEAD_SHELL_DR_DIM])), -1)
+    raise ValueError(f"Unsupported xi dim: {xi.shape[-1]}")

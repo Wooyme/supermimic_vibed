@@ -20,10 +20,15 @@ FIELDS = {
 
 
 class ReplayBuffer:
-    def __init__(self, T: int, N: int, device: str):
+    def __init__(self, T: int, N: int, device: str, state_dim: int = STATE_DIM, xi_dim: int = XI_DIM):
         self.T, self.N, self.device = T, N, device
+        self.state_dim, self.xi_dim = int(state_dim), int(xi_dim)
+        fields = dict(FIELDS)
+        fields["s"] = (self.state_dim, torch.float32)
+        fields["s1"] = (self.state_dim, torch.float32)
+        fields["xi"] = (self.xi_dim, torch.float32)
         self.data = {}
-        for k, (shape, dt) in FIELDS.items():
+        for k, (shape, dt) in fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
             self.data[k] = torch.zeros(shp, dtype=dt, device=device)
         self.ptr, self.size = 0, 0

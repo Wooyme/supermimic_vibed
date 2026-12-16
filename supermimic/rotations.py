@@ -98,11 +98,32 @@ def rot_angle_sq(Ra: torch.Tensor, Rb: torch.Tensor) -> torch.Tensor:
     return torch.acos(cos) ** 2
 
 
-def yaw_mat(R: torch.Tensor) -> torch.Tensor:
-    """Heading (yaw-only) rotation of R, from the projected x axis."""
+def yaw_mat(R: torch.Tensor, mode: str = "pelvis_x") -> torch.Tensor:
+    """Heading (yaw-only) rotation of R.
+
+    Args:
+        R: (..., 3, 3) rotation matrix.
+        mode: ``"pelvis_x"`` (legacy default) projects the pelvis +X axis;
+            ``"pelvis_y"`` derives heading from the pelvis lateral +Y axis
+            (``atan2(-yx, yy)``) with fallback to ``"pelvis_x"`` when
+            ``hypot(yx, yy) < 0.2`` (sideways roll), avoiding pitch gimbal lock
+            for supine/prone postures while matching ``"pelvis_x"`` when upright.
+    """
     fx, fy = R[..., 0, 0], R[..., 1, 0]
-    n = torch.sqrt(fx * fx + fy * fy + 1e-9)
-    c, s = fx / n, fy / n
+    nx = torch.sqrt(fx * fx + fy * fy + 1e-9)
+    cx, sx = fx / nx, fy / nx
+    if mode == "pelvis_x":
+        c, s = cx, sx
+    elif mode == "pelvis_y":
+        yx, yy = R[..., 0, 1], R[..., 1, 1]
+        ny_sq = yx * yx + yy * yy
+        ny = torch.sqrt(ny_sq + 1e-9)
+        cy, sy = yy / ny, -yx / ny
+        use_y = ny_sq >= 0.04  # hypot(yx, yy) >= 0.2
+        c = torch.where(use_y, cy, cx)
+        s = torch.where(use_y, sy, sx)
+    else:
+        raise ValueError(f"Unsupported heading mode: {mode!r}")
     o, one = torch.zeros_like(c), torch.ones_like(c)
     return torch.stack((c, -s, o, s, c, o, o, o, one), -1).reshape(R.shape[:-2] + (3, 3))
 

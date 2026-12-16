@@ -10,6 +10,8 @@ from isaaclab.app import add_launcher_args, launch_simulation
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--num_envs", type=int, default=64)
+parser.add_argument("--robot", choices=["g1", "h180", "g1_head_flex"], default="g1")
+parser.add_argument("--motion_file", default=None)
 add_launcher_args(parser)
 args = parser.parse_args()
 
@@ -23,11 +25,11 @@ from supermimic.robot import TRACKED_BODIES, default_joint_pos_list
 from supermimic.rotations import quat_to_mat, rot_angle_sq
 
 dev = "cuda:0"
-kin = G1Kinematics(dev)
+kin = G1Kinematics(dev, robot=args.robot)
 t0 = time.time()
-motion = MotionLib.from_dir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "lafan1_g1"), kin, dev)
+motion = MotionLib.from_file(args.motion_file, kin, dev) if args.motion_file else MotionLib.from_dir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "lafan1_g1"), kin, dev)
 print(f"motion: {len(motion.names)} clips, {motion.num_frames} frames ({motion.num_frames * 0.02 / 3600:.2f} h), bins {motion.num_bins}, load {time.time() - t0:.1f}s")
-mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev))
+mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(args.robot), device=dev))
 sim_cfg = make_sim(dev, args)
 with launch_simulation(sim_cfg, args):
     env = TrackingSim(sim_cfg, args.num_envs, motion, mdp, eval_mode=True)
@@ -36,9 +38,15 @@ with launch_simulation(sim_cfg, args):
     env.scene.update(0.0)
     S = env.state()
     ref = motion.ref_state(frames)
+    S_act = (S[0], S[1], S[2], S[3], S[4][:, :29], S[5][:, :29])
     names = ["p", "R", "v", "w", "q", "qd"]
-    for n, a, b in zip(names, S, ref):
+    for n, a, b in zip(names, S_act, ref):
         print(f"roundtrip {n}: max err {(a - b).abs().max().item():.2e}")
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+    if env.num_passive > 0:
+        assert S[4][:, 29:].abs().max().item() < 1e-6, S[4][:, 29:].abs().max().item()
+        assert S[5][:, 29:].abs().max().item() < 1e-6, S[5][:, 29:].abs().max().item()
+        print("passive flex reset: exact zero verified")
     # FK vs sim body frames
     d = env.robot.data
     ids = [env.robot.body_names.index(b) for b in TRACKED_BODIES]
@@ -46,11 +54,15 @@ with launch_simulation(sim_cfg, args):
     sq = d.body_link_pose_w.torch[:, ids, 3:7]
     sR_xyzw = quat_to_mat(torch.cat((sq[..., 3:4], sq[..., :3]), -1))
     sR_wxyz = quat_to_mat(sq)
-    bp, bR, bv, bw = kin.forward(*S)
+    bp, bR, bv, bw = kin.forward(*S_act)
     print("FK pos err", (bp - sp).norm(dim=-1).max().item())
+    torch.testing.assert_close(bp, sp, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(bR, sR_xyzw, atol=1e-5, rtol=1e-5)
     print("FK rot err xyzw", rot_angle_sq(bR, sR_xyzw).sqrt().max().item(), " wxyz", rot_angle_sq(bR, sR_wxyz).sqrt().max().item())
     sv = d.body_link_vel_w.torch[:, ids]
     print("FK linvel err", (bv - sv[..., :3]).norm(dim=-1).max().item(), " angvel err", (bw - sv[..., 3:]).norm(dim=-1).max().item())
+    torch.testing.assert_close(bv, sv[..., :3], atol=1e-4, rtol=1e-5)
+    torch.testing.assert_close(bw, sv[..., 3:], atol=1e-4, rtol=1e-5)
     print("ref body vs FK(sim) pos err", (motion.body_p[frames] - bp).norm(dim=-1).max().item())
     # open-loop reference playback via joint targets
     rs = []

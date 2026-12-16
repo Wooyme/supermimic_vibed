@@ -15,6 +15,9 @@ sys.path.insert(0, REPO)
 from isaaclab.app import add_launcher_args, launch_simulation
 
 parser = argparse.ArgumentParser()
+parser.add_argument("--max_train_seconds", type=float, default=0)
+parser.add_argument("--ckpt_seconds", type=float, default=900)
+parser.add_argument("--no_compile", action="store_true")
 parser.add_argument("--num_envs", type=int, default=4096)
 parser.add_argument("--iterations", type=int, default=320_000)
 parser.add_argument("--buffer_steps", type=int, default=1000)
@@ -44,8 +47,36 @@ parser.add_argument("--resume", type=str, default=None)
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 parser.add_argument("--optimizer", type=str, default="adam", choices=["adam", "muon"],
                     help="muon: Muon on hidden Linear weights, Adam on the rest")
+parser.add_argument("--robot", choices=["g1", "h180", "g1_head_flex"], default="g1")
+parser.add_argument("--no_head_shell_dr", action="store_true",
+                    help="disable per-env head-shell inertia and flex-gain DR for g1_head_flex")
+parser.add_argument("--motion_file", default=None)
+parser.add_argument("--z_dim", type=int, default=32)
+parser.add_argument("--latent_mode", choices=["tanh", "sphere"], default="tanh")
+parser.add_argument("--heading_mode", choices=["pelvis_x", "pelvis_y"], default="pelvis_x")
+parser.add_argument("--decoupled_goal", action="store_true")
+parser.add_argument("--heading_invariant_reward", action="store_true",
+                    help="heading- and xy-invariant tracking reward/critic (auto-enabled by --decoupled_goal)")
+parser.add_argument("--z_noise_cos", type=float, default=0.0,
+                    help="max cosine distance d_max for uniform spherical tangent noise during policy imagination")
+parser.add_argument("--z_noise_warmup_iters", type=int, default=2000,
+                    help="linearly ramp spherical z noise from 0 to z_noise_cos after wm_only_iters")
+parser.add_argument("--z_unif_weight", type=float, default=0.0,
+                    help="weight for Wang-Isola spherical uniformity loss on policy latent")
+parser.add_argument("--z_hold_choices", type=str, default="1",
+                    help="comma-separated positive ZOH latent hold intervals, e.g. '1', '1,4', '1,2,4', '4'")
 add_launcher_args(parser)
 args = parser.parse_args()
+if args.decoupled_goal:
+    args.heading_invariant_reward = True
+if args.z_noise_cos < 0.0 or args.z_noise_cos > 2.0:
+    raise ValueError(f"--z_noise_cos must be in [0, 2], got {args.z_noise_cos}")
+if args.z_noise_cos > 0.0 and args.latent_mode != "sphere":
+    raise ValueError("--z_noise_cos > 0 requires --latent_mode sphere")
+if args.z_unif_weight < 0.0:
+    raise ValueError(f"--z_unif_weight must be >= 0, got {args.z_unif_weight}")
+if args.z_unif_weight > 0.0 and args.latent_mode != "sphere":
+    raise ValueError("--z_unif_weight > 0 requires --latent_mode sphere")
 
 import torch
 import torch.nn as nn
@@ -53,11 +84,44 @@ import torch.nn as nn
 from supermimic.buffer import ReplayBuffer
 from supermimic.env import TrackingSim, make_sim
 from supermimic.kinematics import G1Kinematics
-from supermimic.mdp import CRITIC_EXTRA, INV_DIM, MAX_STEP_REWARD, MDP, OBS_DIM, normalize_xi, unflatten_state
+from supermimic.mdp import MAX_STEP_REWARD, MDP, OBS_DIM, critic_in_dim, normalize_xi, unflatten_state
 from supermimic.motion import ACTOR_GOAL_DIM, WM_GOAL_DIM, MotionLib
 import supermimic.networks as networks
-from supermimic.networks import Critic, Policy, WorldModel
-from supermimic.robot import default_joint_pos_list
+from supermimic.networks import (
+    Critic,
+    Policy,
+    WorldModel,
+    parse_z_hold_choices,
+    perturb_sphere_geodesic,
+    sample_zoh_refresh_mask,
+    spherical_uniformity_loss,
+    z_noise_cos_at,
+)
+from supermimic.robot import (
+    default_joint_pos_list,
+    g1_head_flex_config,
+    has_head_shell_dr,
+    passive_joint_names,
+    robot_state_dim,
+    robot_xi_dim,
+)
+
+z_hold_choices = parse_z_hold_choices(args.z_hold_choices)
+_use_zoh = z_hold_choices != (1,)
+_use_z_noise = args.latent_mode == "sphere" and args.z_noise_cos > 0.0
+num_passive = len(passive_joint_names(args.robot))
+state_dim = robot_state_dim(args.robot)
+xi_dim = robot_xi_dim(args.robot)
+randomize_head_shell = has_head_shell_dr(args.robot) and not args.no_head_shell_dr
+head_flex_manifest_sha256 = (
+    g1_head_flex_config()["provenance"]["bfm_head_flex_manifest_sha256"] if args.robot == "g1_head_flex" else None
+)
+args.num_passive_joints = num_passive
+args.state_dim = state_dim
+args.xi_dim = xi_dim
+args.randomize_head_shell = randomize_head_shell
+if head_flex_manifest_sha256 is not None:
+    args.head_flex_manifest_sha256 = head_flex_manifest_sha256
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -67,15 +131,25 @@ dev = "cuda:0"
 os.makedirs(args.log_dir, exist_ok=True)
 json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
 
-kin = G1Kinematics(dev)
-motion = MotionLib.from_dir(args.motion_dir, kin, dev)
-mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev))
+kin = G1Kinematics(dev, robot=args.robot)
+motion = (
+    MotionLib.from_file(args.motion_file, kin, dev, heading_mode=args.heading_mode, decoupled_goal=args.decoupled_goal)
+    if args.motion_file
+    else MotionLib.from_dir(args.motion_dir, kin, dev, heading_mode=args.heading_mode, decoupled_goal=args.decoupled_goal)
+)
+mdp = MDP(
+    kin,
+    motion,
+    torch.tensor(default_joint_pos_list(args.robot), device=dev),
+    heading_mode=args.heading_mode,
+    heading_invariant_reward=args.heading_invariant_reward,
+)
 Hh, HZ = args.hist, args.horizon
-CRITIC_IN = INV_DIM + CRITIC_EXTRA + WM_GOAL_DIM
+CRITIC_IN = critic_in_dim(num_passive=num_passive, xi_dim=xi_dim, wm_goal_dim=WM_GOAL_DIM)
 V_MAX = MAX_STEP_REWARD / (1 - args.gamma)
 
-wm = WorldModel().to(dev)
-pi = Policy(OBS_DIM, ACTOR_GOAL_DIM, hist=Hh).to(dev)
+wm = WorldModel(heading_mode=args.heading_mode, num_passive=num_passive, xi_dim=xi_dim).to(dev)
+pi = Policy(OBS_DIM, ACTOR_GOAL_DIM, hist=Hh, z_dim=args.z_dim, latent_mode=args.latent_mode).to(dev)
 critic = Critic(CRITIC_IN).to(dev)
 
 
@@ -110,6 +184,17 @@ opt_v = build_optimizers(critic)
 start_it, wall_offset, sim_steps = 0, 0.0, 0
 if args.resume:
     ck = torch.load(args.resume, map_location=dev)
+    ck_a = ck["args"]
+    if ck_a.get("robot", "g1") != args.robot:
+        raise ValueError("Resume checkpoint robot mismatch")
+    if int(ck_a.get("num_passive_joints", 0)) != num_passive or int(ck_a.get("xi_dim", 33)) != xi_dim:
+        raise ValueError("Resume checkpoint state/xi dimension mismatch")
+    if head_flex_manifest_sha256 is not None and ck_a.get("head_flex_manifest_sha256") != head_flex_manifest_sha256:
+        raise ValueError("Resume checkpoint head_flex_manifest_sha256 mismatch")
+    if ck_a.get("z_dim", 32) != args.z_dim or ck_a.get("latent_mode", "tanh") != args.latent_mode:
+        raise ValueError("Resume checkpoint latent architecture mismatch")
+    if ck_a.get("heading_mode", "pelvis_x") != args.heading_mode or bool(ck_a.get("decoupled_goal", False)) != args.decoupled_goal:
+        raise ValueError("Resume checkpoint heading_mode/decoupled_goal mismatch")
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck["pi"]), critic.load_state_dict(ck["critic"])
     for opts, key in ((opt_wm, "opt_wm"), (opt_pi, "opt_pi"), (opt_v, "opt_v")):
         for o, sd in zip(opts, ck[key]):
@@ -118,7 +203,7 @@ if args.resume:
 
 
 def _wm_rollout(s, a, xi):
-    S = unflatten_state(s[:, 0])
+    S = unflatten_state(s[:, 0], num_passive=num_passive)
     preds = []
     for j in range(args.wm_window):
         S = wm.step(S, a[:, j], normalize_xi(xi[:, j]))
@@ -127,18 +212,25 @@ def _wm_rollout(s, a, xi):
 
 
 def _wm_err(S_hat, s1, mask):
-    e = wm.weighted_sq_error(S_hat, unflatten_state(s1)).mean(-1)  # (B, k), Bryson-weighted
+    e = wm.weighted_sq_error(S_hat, unflatten_state(s1, num_passive=num_passive)).mean(-1)  # (B, k), Bryson-weighted
     return (e * mask).sum() / mask.sum().clamp(min=1), e[:, -1]
 
 
-def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g):
-    a = pi(o_hist, g)
+_always_refresh = torch.ones(args.pi_batch, 1, dtype=torch.bool, device=dev)
+
+
+def _imag_step(S, o_hist, f, xi, xi_n, g, z_prev, refresh_t, noise_cos_t):
+    z_new = pi.encode(g)
+    if _use_z_noise:
+        z_new = perturb_sphere_geodesic(z_new, noise_cos_t, mode="uniform")
+    z = torch.where(refresh_t, z_new, z_prev) if _use_zoh else z_new
+    a = pi.decode(o_hist, z)
     S1 = wm.step(S, a, xi_n)
     f1 = f + 1
     o1 = mdp.add_noise(mdp.obs(S1, a, xi))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
-    g1, gw1 = motion.goal(f1, S1[0], S1[1])  # the relative-orientation terms carry gradient through S1
-    return S1, a, o_hist, f1, g1, gw1
+    g1, gw1 = motion.goal(f1, S1[0], S1[1])  # carries gradient through S1 in legacy mode
+    return S1, a, o_hist, f1, g1, gw1, z
 
 
 def _reward_term(S, f, a, a_prev):
@@ -149,11 +241,11 @@ def _critic_input(S, f, xi_n, gw):
     return mdp.critic_features(S, f, xi_n, gw)
 
 
-wm_rollout = torch.compile(_wm_rollout)
-wm_err = torch.compile(_wm_err)
-imag_step = torch.compile(_imag_step)
-reward_term = torch.compile(_reward_term)
-critic_input_c = torch.compile(_critic_input)
+wm_rollout = torch.compile(_wm_rollout, disable=args.no_compile)
+wm_err = torch.compile(_wm_err, disable=args.no_compile)
+imag_step = torch.compile(_imag_step, disable=args.no_compile)
+reward_term = torch.compile(_reward_term, disable=args.no_compile)
+critic_input_c = torch.compile(_critic_input, disable=args.no_compile)
 
 
 def lr_at(it: int) -> float:
@@ -193,26 +285,32 @@ def sample_valid_starts(B: int):
 PROFILE = bool(int(os.environ.get("SM_PROFILE", "0")))
 
 
-def policy_update():
+def policy_update(it: int):
     if PROFILE:
         torch.cuda.synchronize(); tq0 = time.time()
     s, h = sample_valid_starts(args.pi_batch)
-    S = unflatten_state(s["s"])
+    S = unflatten_state(s["s"], num_passive=num_passive)
     xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
     xi_n = normalize_xi(xi)
     with torch.no_grad():
-        o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"])
+        o_hist = mdp.obs(unflatten_state(h["s"], num_passive=num_passive), h["a_prev"], h["xi"])
     o_hist = mdp.add_noise(o_hist)
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
     B = args.pi_batch
     g, gw0 = motion.goal(f, S[0], S[1])
+    g0 = g
     gw = gw0
     S0 = S
+    z = torch.zeros(B, args.z_dim, device=dev)
+    refresh_mask = sample_zoh_refresh_mask(B, HZ, z_hold_choices, dev).unsqueeze(-1) if _use_zoh else None
+    noise_curr = z_noise_cos_at(it, args.z_noise_cos, args.wm_only_iters, args.z_noise_warmup_iters)
+    noise_cos_t = torch.tensor(noise_curr, device=dev, dtype=torch.float32)
     Ss, As, Aps, Fs, Gws = [], [], [], [], []
     for t in range(HZ):
         Aps.append(a_prev)
-        S, a_prev, o_hist, f, g, gw = imag_step(S, o_hist, a_prev, f, xi, xi_n, g)
+        ref_t = refresh_mask[t] if _use_zoh else _always_refresh
+        S, a_prev, o_hist, f, g, gw, z = imag_step(S, o_hist, f, xi, xi_n, g, z, ref_t, noise_cos_t)
         Ss.append(S), As.append(a_prev), Fs.append(f), Gws.append(gw)
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
@@ -229,6 +327,17 @@ def policy_update():
     if not args.no_critic:
         J = J + (args.gamma**HZ) * c * critic(_critic_input(S, f, xi_n, gw)).clamp(max=V_MAX)
     loss = -J.mean()
+    if args.z_unif_weight > 0.0:
+        idx_u = torch.randperm(B, device=dev)[:512] if B > 512 else torch.arange(B, device=dev)
+        z_unif = spherical_uniformity_loss(pi.encode(g0[idx_u]), t=2.0, max_samples=512)
+        loss = loss + args.z_unif_weight * z_unif
+        z_unif_log = z_unif.detach()
+    elif args.latent_mode == "sphere":
+        with torch.no_grad():
+            idx_u = torch.randperm(B, device=dev)[:512] if B > 512 else torch.arange(B, device=dev)
+            z_unif_log = spherical_uniformity_loss(pi.encode(g0[idx_u]), t=2.0, max_samples=512)
+    else:
+        z_unif_log = torch.zeros((), device=dev)
     if PROFILE:
         torch.cuda.synchronize(); tq1 = time.time()
     gn = opt_step(opt_pi, loss, pi.parameters(), 1.0, clip_value=0.1)
@@ -266,19 +375,22 @@ def policy_update():
     if PROFILE:
         torch.cuda.synchronize()
         print(f"[prof] imagine fwd {1e3*(tq1-tq0):.0f} ms | bwd {1e3*(tq2-tq1):.0f} ms | critic {1e3*(time.time()-tq2):.0f} ms", flush=True)
-    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach()
+    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach(), z_unif_log, noise_curr
 
 
 # ------------------------------------------------------------------------------------------------
 sim_cfg = make_sim(dev, args)
 with launch_simulation(sim_cfg, args):
-    env = TrackingSim(sim_cfg, args.num_envs, motion, mdp, gamma=args.gamma)
-    buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev)
+    env = TrackingSim(sim_cfg, args.num_envs, motion, mdp, gamma=args.gamma, randomize_head_shell=randomize_head_shell)
+    buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, state_dim=state_dim, xi_dim=xi_dim)
     obs_hist = torch.zeros(args.num_envs, Hh, OBS_DIM, device=dev)
+    z_hold_choices_t = torch.tensor(z_hold_choices, dtype=torch.long, device=dev)
+    env_z = torch.zeros(args.num_envs, args.z_dim, device=dev)
+    env_z_hold = torch.ones(args.num_envs, dtype=torch.long, device=dev)
 
     @torch.no_grad()
     def collect(n_steps: int, stats: dict):
-        global obs_hist, sim_steps
+        global obs_hist, env_z, env_z_hold, sim_steps
         for _ in range(n_steps):
             S = env.state()
             o = mdp.add_noise(mdp.obs(S, env.a_prev, env.xi))
@@ -287,11 +399,18 @@ with launch_simulation(sim_cfg, args):
             g, _ = motion.goal(env.f, S[0], S[1])
             pi.obs_norm.update(o)
             pi.goal_norm.update(g)
-            a = pi(obs_hist, g)
+            if _use_zoh:
+                new_hold = z_hold_choices_t[torch.randint(0, len(z_hold_choices), (args.num_envs,), device=dev)]
+                env_z_hold = torch.where(fresh, new_hold, env_z_hold)
+                refresh = fresh | ((env.ep_step % env_z_hold) == 0)
+                env_z = torch.where(refresh[:, None], pi.encode(g), env_z)
+                a = pi.decode(obs_hist, env_z)
+            else:
+                a = pi(obs_hist, g)
             a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
             out = env.step(a)
             buffer.add(out)
-            S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
+            S0, S1 = unflatten_state(out["s"], num_passive=num_passive), unflatten_state(out["s1"], num_passive=num_passive)
             wm.in_norm.update(wm.inputs(S0, out["a"], normalize_xi(out["xi"])))
             wm.out_norm.update(wm.targets(S0, S1))
             sim_steps += args.num_envs
@@ -303,15 +422,32 @@ with launch_simulation(sim_cfg, args):
                 stats["done"].append(out["done"].float().sum())
 
     stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
+    import signal
+    stop_requested = [False]
+    def request_stop(signum, frame):
+        stop_requested[0] = True
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    run_started = time.monotonic()
+    last_save = run_started
     if buffer.size < args.wm_window:
         collect(max(args.warmup_steps, args.wm_window), stats)
-    log_f = open(os.path.join(args.log_dir, "train_log.csv"), "a")
-    if start_it == 0:
-        log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr\n")
+    log_path = os.path.join(args.log_dir, "train_log.csv")
+    log_extra_cols = True
+    if start_it > 0 and os.path.exists(log_path) and os.path.getsize(log_path) > 0:
+        with open(log_path) as _lf:
+            _hdr = _lf.readline().strip().split(",")
+        log_extra_cols = "z_unif" in _hdr
+    log_f = open(log_path, "a")
+    if start_it == 0 or os.path.getsize(log_path) == 0:
+        log_f.write(
+            "iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,"
+            "imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr,z_unif,z_noise_curr\n"
+        )
     t_start = time.time() - wall_offset
     t_log = time.time()
     step_acc = 0.0
-    agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
+    agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "zu": [], "zn": []}
     for it in range(start_it, args.iterations):
         lr = lr_at(it)
         for o in (*opt_wm, *opt_pi, *opt_v):
@@ -332,11 +468,12 @@ with launch_simulation(sim_cfg, args):
             torch.cuda.synchronize(); tp2 = time.time()
         agg["wm"].append(l), agg["wm8"].append(e8)
         if it >= args.wm_only_iters:
-            pl, vl, ir, gn, surv = policy_update()
+            pl, vl, ir, gn, surv, zu, zn = policy_update(it)
             if prof:
                 torch.cuda.synchronize(); tp3 = time.time()
                 print(f"[prof] collect {1e3*(tp1-tp0):.0f} ms ({n} steps) | wm {1e3*(tp2-tp1):.0f} ms | policy+critic {1e3*(tp3-tp2):.0f} ms", flush=True)
             agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
+            agg["zu"].append(zu), agg["zn"].append(zn)
         if (it + 1) % args.log_every == 0:
             mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
             ips = args.log_every / (time.time() - t_log)
@@ -345,13 +482,18 @@ with launch_simulation(sim_cfg, args):
             term_frac = float(sum(float(v) for v in stats["term"]) / max(sum(float(v) for v in stats["done"]), 1))
             row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
                    mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean(stats["ep_len"]), mean(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
+            if log_extra_cols:
+                row.extend([mean(agg["zu"]), mean(agg["zn"])])
             log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row) + "\n")
             log_f.flush()
+            extra_msg = f" | z_unif {mean(agg['zu']):.3f} z_cos {mean(agg['zn']):.4f}" if args.latent_mode == "sphere" else ""
             print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
-                  f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
+                  f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f}{extra_msg} | {ips:.2f} it/s", flush=True)  # fmt: skip
             stats = {k: [] for k in stats}
             agg = {k: [] for k in agg}
-        if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations:
+        timed_out = args.max_train_seconds > 0 and time.monotonic() - run_started >= args.max_train_seconds
+        stopping = timed_out or stop_requested[0] or it + 1 == args.iterations
+        if (it + 1) % args.ckpt_every == 0 or time.monotonic() - last_save >= args.ckpt_seconds or stopping:
             ck = {"wm": wm.state_dict(), "pi": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": [o.state_dict() for o in opt_wm],
                   "opt_pi": [o.state_dict() for o in opt_pi], "opt_v": [o.state_dict() for o in opt_v], "iteration": it + 1,
                   "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
@@ -363,3 +505,8 @@ with launch_simulation(sim_cfg, args):
             path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
             torch.save(small, path + ".tmp")
             os.replace(path + ".tmp", path)
+
+            last_save = time.monotonic()
+        if stopping:
+            print(f"Training stopped at iteration {it+1}, elapsed {time.monotonic()-run_started:.1f}s", flush=True)
+            break

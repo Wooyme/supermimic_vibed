@@ -20,10 +20,21 @@ from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationContext
 from isaaclab.utils import configclass, instantiate, replace
 
+from .head_shell import nominal_head_shell_xi, sample_head_shell_dr
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
 from .reset_sampling import update_bin_returns
-from .robot import DATA_DIR, G1_CFG, G1_JOINT_NAMES, action_scale
+from .robot import (
+    DATA_DIR,
+    G1_CFG,
+    G1_JOINT_NAMES,
+    articulation_config,
+    g1_head_flex_config,
+    has_head_shell_dr,
+    passive_joint_names,
+    robot_action_scale,
+    robot_xi_dim,
+)
 from .rotations import mat_to_quat, quat_to_mat, so3_exp
 
 
@@ -52,25 +63,45 @@ class TrackingSim:
     """
 
     def __init__(self, sim_cfg, num_envs: int, motion: MotionLib, mdp: MDP, gamma: float = 0.99, eval_mode: bool = False,
-                 max_episode_steps: int = 500, reset_noise: bool = True):
+                 max_episode_steps: int = 500, reset_noise: bool = True, randomize_head_shell: bool = True):
         self.device = sim_cfg.device
         self.sim = SimulationContext(sim_cfg)
-        self.scene = instantiate(TrackingSceneCfg(num_envs=num_envs, env_spacing=0.0, replicate_physics=True))
+        self.robot_name = mdp.kin.robot_name
+        scene_cfg = TrackingSceneCfg(num_envs=num_envs, env_spacing=0.0, replicate_physics=True)
+        scene_cfg.robot = replace(articulation_config(self.robot_name), prim_path="{ENV_REGEX_NS}/Robot")
+        self.scene = instantiate(scene_cfg)
         self.sim.reset()
         self.robot = self.scene["robot"]
-        assert list(self.robot.joint_names) == G1_JOINT_NAMES, self.robot.joint_names
+        passive_names = passive_joint_names(self.robot_name)
+        sim_jnames = list(self.robot.joint_names)
+        expected_jnames = list(G1_JOINT_NAMES) + passive_names
+        if set(sim_jnames) != set(expected_jnames) or len(sim_jnames) != len(expected_jnames):
+            raise AssertionError(f"Unexpected joint names for {self.robot_name}: {sim_jnames}")
+        dev = self.device
+        self.passive_names = passive_names
+        self.num_passive = len(passive_names)
+        self.actuated_ids = [sim_jnames.index(n) for n in G1_JOINT_NAMES]
+        self.passive_ids = [sim_jnames.index(n) for n in passive_names]
+        self.canon_joint_ids = torch.tensor(self.actuated_ids + self.passive_ids, dtype=torch.long, device=dev)
+        self._identity_joint_order = (sim_jnames == expected_jnames)
+        self._sim_from_canon = torch.tensor([expected_jnames.index(n) for n in sim_jnames], dtype=torch.long, device=dev)
+
         self.N = num_envs
         self.motion, self.mdp, self.gamma = motion, mdp, gamma
         self.eval_mode = eval_mode
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
         self.reset_noise = reset_noise and not eval_mode
-        dev = self.device
-        self.default_q = self.robot.data.default_joint_pos.torch[0].clone()
-        self.alpha = torch.tensor([action_scale(n) for n in G1_JOINT_NAMES], device=dev)
+        self.has_head_shell = has_head_shell_dr(self.robot_name)
+        self.randomize_head_shell = bool(randomize_head_shell) and self.has_head_shell and not eval_mode
+        self.xi_dim = robot_xi_dim(self.robot_name)
+        self.default_q = self.robot.data.default_joint_pos.torch[0, self.actuated_ids].clone()
+        self.alpha = torch.tensor([robot_action_scale(n, self.robot_name) for n in G1_JOINT_NAMES], device=dev)
         self.torso_id = self.robot.find_bodies("torso_link")[0][0]
+        self.head_shell_id = self.robot.find_bodies("head_shell_link")[0][0] if self.has_head_shell else None
+        self._zero_passive_full = torch.zeros(self.N, self.num_passive, device=dev) if self.num_passive > 0 else None
 
-        # ---- sim context xi = [friction, joint offsets(29), torso com offset(3)] ----
-        self.xi = torch.zeros(self.N, 33, device=dev)
+        # ---- sim context xi = [friction(1), joint offsets(29), torso com offset(3), (optional) head_shell_dr(10)] ----
+        self.xi = torch.zeros(self.N, self.xi_dim, device=dev)
         self._setup_friction()
         if eval_mode:
             self.xi[:, 0] = 1.0
@@ -87,6 +118,11 @@ class TrackingSim:
             self.xi[:, 30:33] = com
             default_com = self.robot.data.body_com_pose_b.torch[:, self.torso_id, :3].clone()
             self.robot.set_coms_index(coms=(default_com + com).unsqueeze(1), body_ids=[self.torso_id])
+        if self.has_head_shell:
+            if self.randomize_head_shell:
+                self._apply_head_shell_dr()
+            else:
+                self.xi[:, 33:43] = nominal_head_shell_xi(device=dev).unsqueeze(0).expand(self.N, -1)
         self._apply_friction()
 
         # ---- episode bookkeeping ----
@@ -117,6 +153,29 @@ class TrackingSim:
         self._mu_view[:] = self.xi[:, :1]
         self.sim.backend_manager.add_model_change(ModelFlags.SHAPE_PROPERTIES)
 
+    def _apply_head_shell_dr(self):
+        """Sample per-env head-shell inertia and passive flex gains matching BFM-Zero's randomize_head_shell."""
+        cfg = g1_head_flex_config()
+        shell_cfg = cfg["head_shell"]
+        flex_cfg = cfg["head_flex"]
+        ranges = cfg["head_shell_range"]
+        nominal_com = self.robot.data.body_com_pose_b.torch[0, self.head_shell_id, :3].detach().cpu().numpy()
+        masses, coms, inertias_9, k_scale, c_scale, xi_head = sample_head_shell_dr(
+            self.N,
+            ranges,
+            nominal_height=float(shell_cfg["height"]),
+            nominal_com=nominal_com,
+            device=self.device,
+        )
+        self.robot.set_masses_index(masses=masses, body_ids=[self.head_shell_id])
+        self.robot.set_coms_index(coms=coms, body_ids=[self.head_shell_id])
+        self.robot.set_inertias_index(inertias=inertias_9, body_ids=[self.head_shell_id])
+        nom_k = float(flex_cfg["stiffness"])
+        nom_c = float(flex_cfg["damping"])
+        self.robot.write_joint_stiffness_to_sim_index(stiffness=nom_k * k_scale, joint_ids=self.passive_ids)
+        self.robot.write_joint_damping_to_sim_index(damping=nom_c * c_scale, joint_ids=self.passive_ids)
+        self.xi[:, 33:43] = xi_head
+
     # ------------------------------------------------------------------ state
     def state(self):
         d = self.robot.data
@@ -125,7 +184,12 @@ class TrackingSim:
         p = pose[:, :3] - self.scene.env_origins
         quat = pose[:, 3:7]  # Isaac Lab 3 uses xyzw
         R = quat_to_mat(torch.cat((quat[:, 3:4], quat[:, :3]), -1))
-        return (p, R, vel[:, :3], vel[:, 3:6], d.joint_pos.torch.clone(), d.joint_vel.torch.clone())
+        jpos = d.joint_pos.torch.clone()
+        jvel = d.joint_vel.torch.clone()
+        if not self._identity_joint_order:
+            jpos = jpos.index_select(1, self.canon_joint_ids)
+            jvel = jvel.index_select(1, self.canon_joint_ids)
+        return (p, R, vel[:, :3], vel[:, 3:6], jpos, jvel)
 
     # ------------------------------------------------------------------ reset
     def sample_frames(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -168,11 +232,22 @@ class TrackingSim:
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
         quat = mat_to_quat(R)
         pose = torch.cat((p + self.scene.env_origins[env_ids], quat[:, 1:4], quat[:, 0:1]), -1)
+        if self.num_passive > 0:
+            z_p = torch.zeros(n, self.num_passive, device=dev, dtype=q.dtype)
+            q_full = torch.cat((q, z_p), -1)
+            qd_full = torch.cat((qd, z_p), -1)
+            tgt_full = torch.cat((q, z_p), -1)
+        else:
+            q_full, qd_full, tgt_full = q, qd, q
+        if not self._identity_joint_order:
+            q_full = q_full.index_select(1, self._sim_from_canon)
+            qd_full = qd_full.index_select(1, self._sim_from_canon)
+            tgt_full = tgt_full.index_select(1, self._sim_from_canon)
         self.robot.write_root_link_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
         self.robot.write_root_link_velocity_to_sim_index(root_velocity=torch.cat((v, w), -1), env_ids=env_ids)
-        self.robot.write_joint_position_to_sim_index(position=q, env_ids=env_ids)
-        self.robot.write_joint_velocity_to_sim_index(velocity=qd, env_ids=env_ids)
-        self.robot.set_joint_position_target_index(target=q, env_ids=env_ids)
+        self.robot.write_joint_position_to_sim_index(position=q_full, env_ids=env_ids)
+        self.robot.write_joint_velocity_to_sim_index(velocity=qd_full, env_ids=env_ids)
+        self.robot.set_joint_position_target_index(target=tgt_full, env_ids=env_ids)
         self.f[env_ids] = frames
         self.ep_step[env_ids] = 0
         self.a_prev[env_ids] = 0.0
@@ -195,7 +270,13 @@ class TrackingSim:
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
-        target = self.default_q + xi[:, 1:30] + self.alpha * a
+        target_act = self.default_q + xi[:, 1:30] + self.alpha * a
+        if self.num_passive > 0:
+            target = torch.cat((target_act, self._zero_passive_full), -1)
+        else:
+            target = target_act
+        if not self._identity_joint_order:
+            target = target.index_select(1, self._sim_from_canon)
         self.robot.set_joint_position_target_index(target=target)
         self.scene.write_data_to_sim()
         self.sim.step(render=False)

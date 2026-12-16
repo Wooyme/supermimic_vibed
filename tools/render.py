@@ -25,12 +25,13 @@ MJCF = os.path.join(ROOT, "data", "g1_description", "g1_29dof.xml")
 
 def two_robot_xml() -> str:
     xml = open(MJCF).read()
-    xml = re.sub(r'meshdir="[^"]*"', 'meshdir="' + os.path.join(ROOT, 'data', 'g1_description') + '/"', xml)
+    xml = re.sub(r'meshdir="[^"]*"', 'meshdir="' + os.path.join(os.path.dirname(MJCF), re.search(r'meshdir="([^"]*)"', xml).group(1)) + '/"', xml)
     body = xml[xml.index('<body name="pelvis"') : xml.index("</worldbody>")]
     ghost = re.sub(r' name="([^"]+)"', r' name="ref_\1"', body)
     ghost = re.sub(r'rgba="[^"]*"', 'rgba="0.35 0.65 1.0 0.25"', ghost)
     ghost = re.sub(r' (contype|conaffinity|group)="[^"]*"', "", ghost)
-    ghost = ghost.replace("<geom ", '<geom contype="0" conaffinity="0" group="1" ')
+    ghost = re.sub(r' rgba="[^"]*"', "", ghost)
+    ghost = ghost.replace("<geom ", '<geom rgba="0.35 0.65 1.0 0.25" contype="0" conaffinity="0" group="1" ')
     scene = """
     <light pos="0 0 6" dir="0 0 -1" directional="true" diffuse="0.8 0.8 0.8"/>
     <geom name="floor" type="plane" size="0 0 0.05" material="grid" contype="0" conaffinity="0"/>
@@ -50,6 +51,7 @@ def two_robot_xml() -> str:
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--robot", choices=["g1", "h180", "g1_head_flex"], default="g1")
     ap.add_argument("traj")
     ap.add_argument("out")
     ap.add_argument("--clips", nargs="*", default=None)
@@ -62,12 +64,20 @@ def main():
     ap.add_argument("--global_ghost", action="store_true", help="draw the reference at its global xy instead of anchored to the robot")
     a = ap.parse_args()
 
+    global MJCF
+    if a.robot == "g1_head_flex":
+        MJCF = os.path.join(ROOT, "data", "g1_head_flex_description", "g1_29dof_head_flex.xml")
+    else:
+        MJCF = os.path.join(ROOT, "data", a.robot + "_description", a.robot + "_29dof.xml")
     d = dict(np.load(a.traj))
     names = list(d["names"])
     model = mujoco.MjModel.from_xml_string(two_robot_xml())
     model.vis.headlight.ambient[:] = 0.45
     model.vis.headlight.diffuse[:] = 0.55
     data = mujoco.MjData(model)
+    nq_robot = model.nq // 2
+    n_passive = nq_robot - 36
+    q_flex = d.get("q_flex", None)
     renderer = mujoco.Renderer(model, a.height, a.width)
     cam = mujoco.MjvCamera()
     cam.distance, cam.azimuth, cam.elevation = 3.6, 135.0, -12.0
@@ -94,11 +104,15 @@ def main():
             data.qpos[0:3] = d["root_p"][tt, c]
             data.qpos[3:7] = d["root_quat"][tt, c]
             data.qpos[7:36] = d["q"][tt, c]
-            data.qpos[36:39] = d["ref_root_p"][f]
+            if n_passive > 0:
+                data.qpos[36:nq_robot] = q_flex[tt, c] if q_flex is not None else 0.0
+            data.qpos[nq_robot : nq_robot + 3] = d["ref_root_p"][f]
             if not a.global_ghost:  # anchor the reference to the robot's xy, as the tracking reward does
-                data.qpos[36:38] = d["root_p"][tt, c][:2]
-            data.qpos[39:43] = _mat_to_quat(d["ref_root_R"][f])
-            data.qpos[43:72] = d["ref_q"][f]
+                data.qpos[nq_robot : nq_robot + 2] = d["root_p"][tt, c][:2]
+            data.qpos[nq_robot + 3 : nq_robot + 7] = _mat_to_quat(d["ref_root_R"][f])
+            data.qpos[nq_robot + 7 : nq_robot + 36] = d["ref_q"][f]
+            if n_passive > 0:
+                data.qpos[nq_robot + 36 : 2 * nq_robot] = 0.0
             mujoco.mj_kinematics(model, data)
             cam.lookat[:] = [data.qpos[0], data.qpos[1], 0.75]
             renderer.update_scene(data, camera=cam)
@@ -107,7 +121,7 @@ def main():
             label = f"{a.title}  {clip}  t={(f - int(d['clip_start'][c])) * 0.02:5.1f}s"
             if fell_at is not None:
                 label += "  [terminated]"
-            for xy, txt in (((16, 12), label), ((16, a.height - 38), "solid: simulated G1 policy (Isaac Lab + MuJoCo-Warp)   blue ghost: reference")):
+            for xy, txt in (((16, 12), label), ((16, a.height - 38), "solid: simulated policy (Isaac Lab + MuJoCo-Warp)   blue ghost: reference")):
                 bb = draw.textbbox(xy, txt, font=font)
                 draw.rectangle((bb[0] - 6, bb[1] - 4, bb[2] + 6, bb[3] + 4), fill=(255, 255, 255))
                 draw.text(xy, txt, fill=(20, 20, 20), font=font)

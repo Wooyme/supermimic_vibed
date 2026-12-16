@@ -11,13 +11,14 @@ import mujoco
 import numpy as np
 import torch
 
-from .robot import G1_JOINT_NAMES, MJCF_PATH, TRACKED_BODIES
+from .robot import G1_JOINT_NAMES, mjcf_path, TRACKED_BODIES
 from .rotations import axis_angle_to_mat, quat_to_mat
 
 
 class G1Kinematics:
-    def __init__(self, device: str, tracked: list[str] = TRACKED_BODIES):
-        m = mujoco.MjModel.from_xml_path(MJCF_PATH)
+    def __init__(self, device: str, tracked: list[str] = TRACKED_BODIES, robot: str = "g1"):
+        self.robot_name = robot
+        m = mujoco.MjModel.from_xml_path(mjcf_path(robot))
         self.device = device
         jname_to_idx = {n: i for i, n in enumerate(G1_JOINT_NAMES)}
         # moving bodies in tree order (mujoco orders parents before children)
@@ -28,6 +29,8 @@ class G1Kinematics:
             if m.body_jntnum[b] == 0:
                 continue  # fixed links are merged visually only; none are tracked
             jid = m.body_jntadr[b]
+            if m.jnt_type[jid] != mujoco.mjtJoint.mjJNT_FREE and m.joint(jid).name not in jname_to_idx:
+                continue  # skip passive joints/bodies (e.g. head_flex_link, head_shell_link)
             mj_to_local[b] = len(bodies)
             bodies.append(name)
             if m.jnt_type[jid] == mujoco.mjtJoint.mjJNT_FREE:

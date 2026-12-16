@@ -21,20 +21,39 @@ WM_GOAL_DIM = ACTOR_GOAL_DIM + GOAL_FRAMES * 3
 
 
 class MotionLib:
-    def __init__(self, files: list[str], kin: G1Kinematics, device: str, src_fps: float = 30.0):
+    heading_mode: str = "pelvis_x"
+    decoupled_goal: bool = False
+
+    def __init__(
+        self,
+        files: list[str],
+        kin: G1Kinematics,
+        device: str,
+        src_fps: float = 30.0,
+        clips=None,
+        heading_mode: str = "pelvis_x",
+        decoupled_goal: bool = False,
+    ):
+        if heading_mode not in ("pelvis_x", "pelvis_y"):
+            raise ValueError(f"Unsupported heading_mode: {heading_mode!r}")
         self.device = device
-        self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
+        self.heading_mode = heading_mode
+        self.decoupled_goal = bool(decoupled_goal)
+        self.names = [os.path.splitext(os.path.basename(f))[0] for f in files] if clips is None else [c[0] for c in clips]
         ps, qs, js = [], [], []
         lens = []
-        for f in files:
-            raw = torch.tensor(np.loadtxt(f, delimiter=","), dtype=torch.float32)
+        for idx, f in enumerate(files):
+            raw = torch.tensor(np.loadtxt(f, delimiter=","), dtype=torch.float32) if clips is None else torch.tensor(clips[idx][1], dtype=torch.float32)
+            fps = src_fps if clips is None else clips[idx][2]
+            if raw.ndim != 2 or raw.shape[0] < 2 or raw.shape[1] != 36 or not torch.isfinite(raw).all() or fps <= 0:
+                raise ValueError(f"Invalid motion: {f}")
             p, q_xyzw, j = raw[:, :3], raw[:, 3:7], raw[:, 7:36]
             quat = torch.cat((q_xyzw[:, 3:4], q_xyzw[:, :3]), -1)
             # resample to 50 Hz
             T_src = raw.shape[0]
-            dur = (T_src - 1) / src_fps
+            dur = (T_src - 1) / fps
             n = int(np.floor(dur / CONTROL_DT)) + 1
-            t = torch.arange(n, dtype=torch.float32) * CONTROL_DT * src_fps
+            t = torch.arange(n, dtype=torch.float32) * CONTROL_DT * fps
             i0 = torch.clamp(t.floor().long(), max=T_src - 2)
             a = (t - i0.float()).clamp(0, 1)
             p = p[i0] * (1 - a[:, None]) + p[i0 + 1] * a[:, None]
@@ -92,9 +111,47 @@ class MotionLib:
             self.frame_bin[s:e] = b
 
     @staticmethod
-    def from_dir(path: str, kin: G1Kinematics, device: str) -> MotionLib:
+    def from_dir(
+        path: str,
+        kin: G1Kinematics,
+        device: str,
+        heading_mode: str = "pelvis_x",
+        decoupled_goal: bool = False,
+    ) -> MotionLib:
         files = sorted(glob.glob(os.path.join(path, "*.csv")))
-        return MotionLib(files, kin, device)
+        if not files:
+            raise ValueError(f"No CSV motions in {path}")
+        return MotionLib(files, kin, device, heading_mode=heading_mode, decoupled_goal=decoupled_goal)
+
+    @staticmethod
+    def from_file(
+        path: str,
+        kin: G1Kinematics,
+        device: str,
+        heading_mode: str = "pelvis_x",
+        decoupled_goal: bool = False,
+    ) -> MotionLib:
+        import joblib
+        data = joblib.load(path)
+        if not isinstance(data, dict) or not data:
+            raise ValueError("Motion library must be a nonempty dictionary")
+        clips = []
+        for name, clip in data.items():
+            p, q, j = [np.asarray(clip[k]) for k in ("root_trans_offset", "root_rot", "dof")]
+            if p.shape != (len(j), 3) or q.shape != (len(j), 4) or j.shape != (len(j), 29):
+                raise ValueError(f"Invalid shapes for {name}")
+            norm = np.linalg.norm(q, axis=-1, keepdims=True)
+            if not np.isfinite(norm).all() or (norm < 1e-8).any():
+                raise ValueError(f"Invalid quaternion for {name}")
+            clips.append((name, np.concatenate((p, q / norm, j), axis=-1), clip["fps"]))
+        return MotionLib(
+            [c[0] for c in clips],
+            kin,
+            device,
+            clips=clips,
+            heading_mode=heading_mode,
+            decoupled_goal=decoupled_goal,
+        )
 
     def future_frames(self, f: torch.Tensor, K: int) -> torch.Tensor:
         """Frames f+1..f+K clamped to the clip's last frame, shape (B, K)."""
@@ -108,13 +165,41 @@ class MotionLib:
         requested = f.unsqueeze(-1) + 1 + torch.arange(GOAL_FRAMES, device=f.device) * GOAL_STRIDE
         return torch.minimum(requested, end), requested <= end
 
+    def ref_goal(self, f: torch.Tensor) -> torch.Tensor:
+        """Reference-only ``actor_goal`` without requiring robot root pose ``(p, R)``.
+
+        When ``self.decoupled_goal`` is True, returns the pure reference heading-relative
+        actor goal (identical to ``goal(f, p, R)[0]`` for any robot ``(p, R)``).
+        When ``self.decoupled_goal`` is False (legacy checkpoints), evaluates the actor
+        goal at the reference root pose ``(root_p[f], root_R[f])``.
+        """
+        fut, recorded = self.goal_frames(f)
+        rec = recorded.unsqueeze(-1)
+        qd = torch.where(rec, self.qd[fut], 0.0)
+        v = torch.where(rec, self.root_v_local[fut], 0.0)
+        w = torch.where(rec, self.root_w_local[fut], 0.0)
+        H_ref = yaw_mat(self.root_R[f], mode=self.heading_mode)
+        Ht = H_ref.transpose(-1, -2).unsqueeze(-3)
+        dp = (Ht @ (self.root_p[fut] - self.root_p[f].unsqueeze(-2)).unsqueeze(-1)).squeeze(-1)
+        if self.decoupled_goal:
+            ori = mat_to_6d(Ht @ self.root_R[fut])
+        else:
+            rRt = self.root_R[f].transpose(-1, -2).unsqueeze(-3)
+            ori = mat_to_6d(rRt @ self.root_R[fut])
+        return torch.cat((self.q[fut], qd * 0.1, dp, v, w, ori), -1).flatten(-2)
+
     def goal(self, f: torch.Tensor, p: torch.Tensor, R: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``(actor_goal, wm_goal)`` from a strided window of future reference frames.
 
-        Per frame (actor, deployable): joint positions and velocities; the reference root trajectory in
-        the current reference heading frame (displacement and root-frame velocities, reference only);
-        and the reference root orientation relative to the robot root (6D, IMU-observable).
-        ``wm_goal`` (critic only) adds the reference root position relative to the robot root.
+        Legacy mode (``decoupled_goal=False``):
+            Actor goal uses robot-relative orientation ``mat_to_6d(R^T @ root_R[fut])``;
+            ``wm_goal`` (critic only) adds robot-relative position ``R^T @ (root_p[fut] - p)``.
+        Decoupled mode (``decoupled_goal=True``):
+            Actor goal uses pure reference heading-relative orientation
+            ``mat_to_6d(H_ref^T @ root_R[fut])`` (zero dependence on robot ``(p, R)``);
+            ``wm_goal`` (critic only) adds heading-aligned height-anchored relative position
+            ``R^T @ ((0, 0, rp_z - p_z) + dR @ (root_p[fut] - rp))`` where ``dR = H_rob @ H_ref^T``
+            (100% invariant to world xy shift and global yaw).
         Slots beyond the clip hold the final pose with zero velocity.
         """
         fut, recorded = self.goal_frames(f)  # (B,N)
@@ -122,12 +207,22 @@ class MotionLib:
         qd = torch.where(rec, self.qd[fut], 0.0)
         v = torch.where(rec, self.root_v_local[fut], 0.0)
         w = torch.where(rec, self.root_w_local[fut], 0.0)
-        Ht = yaw_mat(self.root_R[f]).transpose(-1, -2).unsqueeze(-3)
-        dp = (Ht @ (self.root_p[fut] - self.root_p[f].unsqueeze(-2)).unsqueeze(-1)).squeeze(-1)
+        H_ref = yaw_mat(self.root_R[f], mode=self.heading_mode)
+        Ht = H_ref.transpose(-1, -2).unsqueeze(-3)
+        rp = self.root_p[f]
+        dp = (Ht @ (self.root_p[fut] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1)
         Rt = R.transpose(-1, -2).unsqueeze(-3)
-        rel_ori = mat_to_6d(Rt @ self.root_R[fut])
-        rel_pos = (Rt @ (self.root_p[fut] - p.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1)
-        actor = torch.cat((self.q[fut], qd * 0.1, dp, v, w, rel_ori), -1).flatten(-2)
+        if self.decoupled_goal:
+            ori = mat_to_6d(Ht @ self.root_R[fut])
+            H_rob = yaw_mat(R, mode=self.heading_mode)
+            dz = torch.cat((torch.zeros_like(p[..., :2]), rp[..., 2:3] - p[..., 2:3]), -1)
+            rel_pos = (Rt @ dz.unsqueeze(-2).unsqueeze(-1)).squeeze(-1) + (
+                (R.transpose(-1, -2) @ H_rob).unsqueeze(-3) @ dp.unsqueeze(-1)
+            ).squeeze(-1)
+        else:
+            ori = mat_to_6d(Rt @ self.root_R[fut])
+            rel_pos = (Rt @ (self.root_p[fut] - p.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1)
+        actor = torch.cat((self.q[fut], qd * 0.1, dp, v, w, ori), -1).flatten(-2)
         return actor, torch.cat((actor, rel_pos.flatten(-2)), -1)
 
     def ref_state(self, f: torch.Tensor):

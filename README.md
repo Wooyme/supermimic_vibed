@@ -235,3 +235,77 @@ return 0.842 instead of 0.829. One run per version, so the size of the gain is i
 The code in this repository is released under the [MIT License](LICENSE).
 
 Copyright (c) 2026 ETH Zurich, Chong Zhang.
+
+## H180 native training (no Docker)
+
+H180 uses the cleaned MJCF/low-poly meshes and motor configuration from BFM-Zero.
+Its 29 joint names match G1, but its geometry, inertia, limits, default pose and
+PD parameters are selected separately. The source motor armatures/gains are estimates.
+Training retains SuperMimic's reward, Newton/MuJoCo-Warp backend, 50 Hz control,
+and disabled self-collision. Existing G1 CSV commands and checkpoints remain supported.
+
+```bash
+python tools/import_h180_assets.py ../../BFM-Zero
+bash tools/setup_native.sh
+bash tools/download_ground.sh
+.venv/bin/python tools/mjcf_to_usd.py --robot h180
+.venv/bin/python -m unittest tools.test_buffer tools.test_reset_sampling tools.test_motion_goal tools.test_world_model tools.test_h180
+.venv/bin/python tools/test_env.py --robot h180 --motion_file data/lafan_h180_10s-clipped.pkl
+./run_train_native.sh h180_main
+```
+
+The native installer creates an independent Python 3.12 environment using the pinned
+Isaac Lab lock file plus standalone importers. It does not alter other environments.
+The launcher uses `nohup`, records its PID and resource samples, trains from scratch
+for 7200 seconds, then evaluates all 862 clips. Setup and final evaluation are outside
+this budget; initial collection, world-model warmup and compilation during training
+are included. The time limit is checked at iteration boundaries, followed by an atomic
+checkpoint save. `last.pt` contains optimizer state for `--resume`; numbered checkpoints
+contain the policy/world model. Inputs and package versions are recorded in
+`logs/<run>/run_manifest.json`; scores are in `final_eval.json`.
+
+The default 16 GB profile is 1024 environments, 1000 replay steps, WM batch 512 and
+policy batch 512. Extra launcher arguments override these settings. Use
+`--num_envs 512 --wm_batch 256 --pi_batch 256` if needed. A foreground run uses the same
+arguments directly with `supermimic/train.py`; `--max_train_seconds 0` disables the
+limit. `--no_compile` is available for debugging.
+
+The PKL reader uses the original root translations, xyzw root quaternions and DoFs;
+it preserves clip names/boundaries and resamples 30 Hz to 50 Hz (499 frames per clip).
+It does not change retargeting or ground alignment. Evaluate and render with:
+
+```bash
+.venv/bin/python supermimic/evaluate.py --run_dir logs/h180_main --ckpt logs/h180_main/last.pt --record logs/h180_main/traj.npz
+.venv/bin/python tools/render.py --robot h180 logs/h180_main/traj.npz results/h180.mp4 --clips walk1_subject1_clip0
+```
+
+### H180 two-hour result and local preview
+
+The 2026-11-11 native run completed 7200.4 seconds of training at iteration 27112
+(69,472,256 simulator transitions). Deterministic evaluation on all 862 clips gives
+normalized return **0.8210**, with **10 failed clips**. Run metadata and per-clip
+scores are in `results/h180_20261111_2h/`.
+
+The final policy/world-model checkpoint and recorded evaluation trajectories were
+copied locally to `logs/h180_20261111_2h/ckpt_027112.pt` and `traj.npz`.
+Previews can be played without a local Isaac Lab installation:
+
+```bash
+ffplay -autoexit results/h180_20261111_2h/preview.mp4
+ffplay -autoexit results/h180_20261111_2h/failures.mp4
+```
+
+The preview includes walking, dance, jumping, get-up and sprint examples. The solid
+robot is the policy's simulated motion; blue is the reference, with reference XY
+anchored to the robot as in the tracking reward. For the recorded global reference
+trajectory, add `--global_ghost` when rendering. To render another clip (requires
+MuJoCo, NumPy, Pillow and ffmpeg, but no torch/Isaac Lab):
+
+```bash
+python tools/render.py --robot h180 logs/h180_20261111_2h/traj.npz results/h180_walk.mp4 --clips walk1_subject1_clip1 --seconds 10
+```
+
+Available clip names and scores are listed in
+`results/h180_20261111_2h/final_eval.json`. Recorded replay displays existing
+simulation results; rerunning the policy in physics uses `supermimic/evaluate.py`
+in the native training environment.
