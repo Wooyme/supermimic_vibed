@@ -240,6 +240,57 @@ def robot_action_scale(name, robot="g1"):
     return float(data["control"]["action_scale"]) * data["dof_effort_limit_list"][i] / data["control"]["stiffness"][key]
 
 
+def robot_pd_params(robot: str = "g1") -> tuple[list[float], list[float], list[float]]:
+    """Return per-joint ``(stiffness, damping, effort_limit)`` in ``G1_JOINT_NAMES`` order.
+
+    Matches :func:`articulation_config` 1:1 so analytic PD torque regularization in :mod:`supermimic.mdp`
+    uses the exact actuator gains and effort limits simulated in MuJoCo-Warp.
+    """
+    if robot == "g1":
+        kp, kd, eff = [], [], []
+        for name in G1_JOINT_NAMES:
+            effort, _, arm = motor_of(name)
+            kp.append(float(_kp(arm)))
+            kd.append(float(_kd(arm)))
+            eff.append(float(effort))
+        return kp, kd, eff
+    if robot == "h180":
+        data = H180_DATA
+    elif robot == "g1_head_flex":
+        data = _get_g1_head_flex_data()
+    else:
+        raise ValueError(f"Unknown robot: {robot}")
+    kp, kd, eff = [], [], []
+    for i, name in enumerate(G1_JOINT_NAMES):
+        key = name.replace("left_", "").replace("right_", "").removesuffix("_joint")
+        kp.append(float(data["control"]["stiffness"][key]))
+        kd.append(float(data["control"]["damping"][key]))
+        eff.append(float(data["dof_effort_limit_list"][i]))
+    return kp, kd, eff
+
+
+_TOTAL_MASS_CACHE: dict[str, float] = {}
+
+
+def robot_total_mass_kg(robot: str = "g1") -> float:
+    """Return total robot mass in kg (used to normalize ground reaction forces in bodyweight units)."""
+    cached = _TOTAL_MASS_CACHE.get(robot)
+    if cached is not None:
+        return cached
+    if robot == "g1_head_flex":
+        prov = _get_g1_head_flex_data().get("provenance", {})
+        if "total_mass_kg" in prov:
+            mass = float(prov["total_mass_kg"])
+            _TOTAL_MASS_CACHE[robot] = mass
+            return mass
+    import mujoco
+
+    m = mujoco.MjModel.from_xml_path(mjcf_path(robot))
+    mass = float(m.body_mass.sum())
+    _TOTAL_MASS_CACHE[robot] = mass
+    return mass
+
+
 def articulation_config(robot="g1"):
     g1_cfg = _get_g1_cfg()
     if robot == "g1":

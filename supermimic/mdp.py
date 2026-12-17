@@ -15,7 +15,10 @@ from .dimensions import STATE_DIM, XI_DIM, inv_dim_for
 from .head_shell import HEAD_SHELL_DR_DIM, normalize_head_shell_xi
 from .kinematics import G1Kinematics
 from .motion import CONTROL_DT, WM_GOAL_DIM, MotionLib
+from .robot import G1_JOINT_NAMES, TRACKED_BODIES, robot_action_scale, robot_pd_params
 from .rotations import mat_to_6d, quat_to_mat, mat_to_quat, rot_angle_sq, yaw_mat
+
+FOOT_BODY_NAMES = ("left_ankle_roll_link", "right_ankle_roll_link")
 
 OBS_DIM = 29 + 29 + 3 + 3 + 29
 NUM_J = 29
@@ -158,6 +161,21 @@ class MDP:
         dev = default_q.device
         self.obs_noise = OBS_NOISE.to(dev)
         self.obs_scale = OBS_SCALE.to(dev)
+        robot_name = getattr(kin, "robot_name", "g1")
+        kp_l, kd_l, eff_l = robot_pd_params(robot_name)
+        self.kp = torch.tensor(kp_l, dtype=default_q.dtype, device=dev)
+        self.kd = torch.tensor(kd_l, dtype=default_q.dtype, device=dev)
+        self.effort_limit = torch.tensor(eff_l, dtype=default_q.dtype, device=dev)
+        self.action_scale = torch.tensor(
+            [robot_action_scale(n, robot_name) for n in G1_JOINT_NAMES],
+            dtype=default_q.dtype,
+            device=dev,
+        )
+        self.foot_body_mask = torch.tensor(
+            [n in FOOT_BODY_NAMES for n in TRACKED_BODIES],
+            dtype=torch.bool,
+            device=dev,
+        )
 
     def _yaw_delta(self, R: torch.Tensor, rR: torch.Tensor) -> torch.Tensor:
         """Pure-yaw rotation aligning reference heading frame to robot heading frame."""
@@ -257,13 +275,111 @@ class MDP:
         alive = (1 - torch.sigmoid((e_z - self.cfg.term_height) / tz)) * (1 - torch.sigmoid((e_tilt - self.cfg.term_tilt) / tt))
         return 1 - alive
 
-    def mix_reg_penalty(self, S, a: torch.Tensor, a_prev: torch.Tensor) -> torch.Tensor:
+    def mix_reg_penalty(
+        self,
+        S,
+        a: torch.Tensor,
+        a_prev: torch.Tensor,
+        action_rate_scale: float = 1.0,
+    ) -> torch.Tensor:
         """Reference-free action-rate and soft-joint-limit penalty (already multiplied by dt)."""
         c = self.cfg
         q_act = S[4][..., :NUM_J]
         r_rate = ((a - a_prev) ** 2).sum(-1)
         r_lim = (torch.relu(q_act - self.soft_hi) + torch.relu(self.soft_lo - q_act)).sum(-1)
-        return (c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
+        return (c.w_action_rate * float(action_rate_scale) * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
+
+    def mix_impact_grf_penalty(
+        self,
+        S_prev,
+        bp_prev: torch.Tensor,
+        bv_prev: torch.Tensor,
+        S_curr,
+        bp_curr: torch.Tensor,
+        bv_curr: torch.Tensor,
+        a: torch.Tensor,
+        xi: torch.Tensor,
+        *,
+        w_impact: float = 0.0,
+        w_grf: float = 0.0,
+        w_effort: float = 0.0,
+        non_foot_scale: float = 2.0,
+        cap: float = 1.5,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Differentiable ground-impact, net-GRF, and PD-effort penalty for mixup rollouts (multiplied by dt).
+
+        All deadzones are empirically calibrated against LAFAN1 walking & human ``fallAndGetUp`` rising
+        trajectories so gentle hand/knee planting and normal locomotion stay near-zero while impulsive
+        floor-slamming and ballistic get-up launches receive smooth, bounded negative gradients:
+          - Near-ground proximity gate: ``sigmoid((0.14 - min(z_t, z_{t+1})) / 0.025)`` covering ankles
+            (0.03-0.13 m), knees (0.05-0.08 m), and wrists/hands (0.03-0.12 m) during ground contact.
+          - Pre-impact downward speed deadzone ``0.45 m/s`` (gentle planting free; >1.5 m/s slam penalized).
+          - Contact vertical rebound acc deadzone ``25.0 m/s^2`` (human getup <= ~30-50; slamming hits 95-158).
+          - Net vertical GRF / root acc deadzone ``a_z > 6.0 m/s^2`` (~1.61x BW), ``||a_root|| > 8.0 m/s^2``,
+            and vertical root speed ``|v_z| > 0.85 m/s`` (prevents ballistic overshoot).
+          - Analytical PD torque ratio ``|tau_cmd| / tau_lim > 0.50`` (protects 5 Nm wrists / 25 Nm elbows)
+            and joint acceleration ``|qdd| > 100 rad/s^2``.
+        Smooth ``cap * tanh(raw / cap)`` saturation keeps episode returns strictly positive so the policy
+        cannot exploit early termination to escape penalties.
+        """
+        v0, q0, qd0 = S_prev[2], S_prev[4][..., :NUM_J], S_prev[5][..., :NUM_J]
+        v1, qd1 = S_curr[2], S_curr[5][..., :NUM_J]
+        zero = v1[..., 0] * 0.0
+
+        # 1. Per-body ground-impact penalty (pre-contact downward slam velocity + contact rebound impulse)
+        if w_impact > 0.0:
+            z_min = torch.minimum(bp_prev[..., 2], bp_curr[..., 2])
+            w_near = torch.sigmoid((0.14 - z_min) / 0.025)
+            vz_down = F.softplus((-bv_prev[..., 2] - 0.45) / 0.15) * 0.15
+            abz = (bv_curr[..., 2] - bv_prev[..., 2]) / CONTROL_DT
+            a_imp = F.softplus((abz - 25.0) / 5.0) * 5.0
+            body_w = torch.where(
+                self.foot_body_mask,
+                torch.ones(len(TRACKED_BODIES), dtype=v1.dtype, device=v1.device),
+                torch.full((len(TRACKED_BODIES),), float(non_foot_scale), dtype=v1.dtype, device=v1.device),
+            )
+            pen_slam_v = (w_near * body_w * (vz_down ** 2)).sum(-1)
+            pen_slam_a = (w_near * body_w * ((a_imp / 30.0) ** 2)).sum(-1)
+            pen_impact = pen_slam_v + pen_slam_a
+        else:
+            pen_slam_v = zero
+            pen_slam_a = zero
+            pen_impact = zero
+
+        # 2. Net GRF (Newton's 2nd law root acceleration) + ballistic vertical speed limiter
+        if w_grf > 0.0:
+            a_root = (v1 - v0) / CONTROL_DT
+            az_exc = F.softplus((a_root[..., 2] - 6.0) / 1.5) * 1.5
+            anorm = torch.sqrt((a_root * a_root).sum(-1) + 1e-6)
+            anorm_exc = F.softplus((anorm - 8.0) / 2.0) * 2.0
+            vz_exc = F.softplus((v1[..., 2].abs() - 0.85) / 0.15) * 0.15
+            pen_grf = (az_exc / 6.0) ** 2 + 0.5 * (anorm_exc / 8.0) ** 2 + (vz_exc / 0.5) ** 2
+        else:
+            pen_grf = zero
+
+        # 3. Analytical PD torque saturation + joint acceleration smoothness
+        if w_effort > 0.0:
+            q_tgt = self.default_q + xi[..., 1:30] + self.action_scale * a
+            tau_cmd = self.kp * (q_tgt - q0) - self.kd * qd0
+            # Keep soft upper bound at 2x limit so gradient does not vanish at actuator clip saturation.
+            tau_ratio = (tau_cmd.abs() / self.effort_limit).clamp(max=2.0)
+            tau_exc = F.softplus((tau_ratio - 0.50) / 0.10) * 0.10
+            qdd = (qd1 - qd0) / CONTROL_DT
+            qdd_exc = F.softplus((qdd.abs() - 100.0) / 20.0) * 20.0
+            pen_effort = (tau_exc ** 2).sum(-1) + ((qdd_exc / 100.0) ** 2).mean(-1)
+        else:
+            pen_effort = zero
+
+        raw = float(w_impact) * pen_impact + float(w_grf) * pen_grf + float(w_effort) * pen_effort
+        capped = float(cap) * torch.tanh(raw / float(cap)) if cap > 0.0 else raw
+        return -capped * CONTROL_DT, {
+            "raw": raw.detach(),
+            "capped": capped.detach(),
+            "slam_v": pen_slam_v.detach(),
+            "slam_a": pen_slam_a.detach(),
+            "grf": pen_grf.detach(),
+            "effort": pen_effort.detach(),
+        }
 
     def mix_soft_termination(
         self,
@@ -375,6 +491,49 @@ class MDP:
         wb = a.clamp(min=1e-4)
         lse = tau * torch.logaddexp(r_a / tau + torch.log(wa), r_b / tau + torch.log(wb))
         return lse * CONTROL_DT
+
+    def mix_transition_reward(self, S, f_b: torch.Tensor) -> torch.Tensor:
+        """Wide-capture goal-reaching reward directly toward target frame ``f_b`` (multiplied by dt).
+
+        Combines sharp Gaussian capture kernels with smooth-L1 linear potential terms on pelvis
+        height, gravity alignment, and joint posture so BPTT retains strong non-vanishing upward
+        gradients across large posture/contact-mode gaps (e.g. kneeling ``p_z ~ 0.38 m`` ->
+        walking ``p_z ~ 0.75 m``). Root velocity tracking is softly gated by height proximity so
+        the policy cannot farm walking-velocity reward by shuffling on its knees.
+        """
+        m = self.motion
+        p, R, v, w, q, _ = S
+        q_act = q[..., :NUM_J]
+        pz = p[..., 2]
+        Rt = R.transpose(-1, -2)
+        v_loc = (Rt @ v.unsqueeze(-1)).squeeze(-1)
+        w_loc = (Rt @ w.unsqueeze(-1)).squeeze(-1)
+        g_b = -R[..., 2, :]
+
+        q_b = m.q[f_b]
+        pz_b = m.root_p[f_b][..., 2]
+        v_b = m.root_v_local[f_b]
+        w_b = m.root_w_local[f_b]
+        gb_b = -m.root_R[f_b][..., 2, :]
+
+        dz_sq = (pz - pz_b) ** 2
+        dz_abs = torch.sqrt(dz_sq + 0.02**2) - 0.02
+        r_z = 0.5 * torch.exp(-dz_sq / (0.20**2)) + 0.5 * F.leaky_relu(1.0 - dz_abs / 0.80, negative_slope=0.25)
+
+        eg_sq = ((g_b - gb_b) ** 2).sum(-1)
+        eg_abs = torch.sqrt(eg_sq + 0.05**2) - 0.05
+        r_g = 0.5 * torch.exp(-eg_sq / (0.40**2)) + 0.5 * F.leaky_relu(1.0 - eg_abs / 1.50, negative_slope=0.25)
+
+        eq_ms = ((q_act - q_b) ** 2).mean(-1)
+        eq_rms = torch.sqrt(eq_ms + 0.05**2) - 0.05
+        r_q = 0.5 * torch.exp(-eq_ms / (0.60**2)) + 0.5 * F.leaky_relu(1.0 - eq_rms / 1.50, negative_slope=0.25)
+
+        ev = ((v_loc - v_b) ** 2).sum(-1)
+        ew = ((w_loc - w_b) ** 2).sum(-1)
+        height_gate = torch.exp(-dz_sq / (0.30**2))
+        r_vel = height_gate * (0.12 * torch.exp(-ev / (1.5**2)) + 0.08 * torch.exp(-ew / (3.0**2)))
+
+        return (0.35 * r_z + 0.20 * r_g + 0.25 * r_q + r_vel) * CONTROL_DT
 
     def mix_critic_features(self, S, xi_n: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
         """Reference-free critic input for mixup rollouts: invariant state + sim context + latent z."""

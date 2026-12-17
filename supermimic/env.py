@@ -17,6 +17,7 @@ from newton import ModelFlags
 import isaaclab.sim as sim_utils
 from isaaclab.assets import AssetBaseCfg
 from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.sensors import ContactSensorCfg
 from isaaclab.sim import SimulationContext
 from isaaclab.utils import configclass, instantiate, replace
 
@@ -48,6 +49,15 @@ class TrackingSceneCfg(InteractiveSceneCfg):
     robot = replace(G1_CFG, prim_path="{ENV_REGEX_NS}/Robot")
 
 
+@configclass
+class TrackingSceneWithContactCfg(TrackingSceneCfg):
+    contact_forces = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/.*",
+        update_period=0.0,
+        history_length=0,
+    )
+
+
 def make_sim(device: str, args) -> SimulationContext:
     physics = NewtonCfg(
         solver_cfg=MJWarpSolverCfg(njmax=500, nconmax=128, cone="pyramidal", integrator="implicitfast", use_mujoco_contacts=True),
@@ -64,15 +74,21 @@ class TrackingSim:
 
     def __init__(self, sim_cfg, num_envs: int, motion: MotionLib, mdp: MDP, gamma: float = 0.99, eval_mode: bool = False,
                  max_episode_steps: int = 500, reset_noise: bool = True, randomize_head_shell: bool = True,
-                 sim_mix_frac: float = 0.0, mix_min_height: float = 0.10):
+                 sim_mix_frac: float = 0.0, mix_min_height: float = 0.10, slal_bin_weight: float = 1.0,
+                 enable_contact_sensor: bool = False):
         self.device = sim_cfg.device
         self.sim = SimulationContext(sim_cfg)
         self.robot_name = mdp.kin.robot_name
-        scene_cfg = TrackingSceneCfg(num_envs=num_envs, env_spacing=0.0, replicate_physics=True)
-        scene_cfg.robot = replace(articulation_config(self.robot_name), prim_path="{ENV_REGEX_NS}/Robot")
+        scene_cls = TrackingSceneWithContactCfg if enable_contact_sensor else TrackingSceneCfg
+        scene_cfg = scene_cls(num_envs=num_envs, env_spacing=0.0, replicate_physics=True)
+        robot_cfg = replace(articulation_config(self.robot_name), prim_path="{ENV_REGEX_NS}/Robot")
+        if enable_contact_sensor:
+            robot_cfg.spawn = replace(robot_cfg.spawn, activate_contact_sensors=True)
+        scene_cfg.robot = robot_cfg
         self.scene = instantiate(scene_cfg)
         self.sim.reset()
         self.robot = self.scene["robot"]
+        self.contact_sensor = self.scene["contact_forces"] if enable_contact_sensor else None
         passive_names = passive_joint_names(self.robot_name)
         sim_jnames = list(self.robot.joint_names)
         expected_jnames = list(G1_JOINT_NAMES) + passive_names
@@ -135,7 +151,14 @@ class TrackingSim:
         self.ep_ret = torch.zeros(self.N, device=dev)
         self.G_max = MAX_STEP_REWARD / (1 - gamma)
         self.bin_G = torch.full((motion.num_bins,), 0.0, device=dev)
-        self.bin_w_avg = torch.full((motion.num_bins,), 1.0 / motion.num_bins, device=dev)
+        if slal_bin_weight < 0.0:
+            raise ValueError(f"slal_bin_weight must be >= 0, got {slal_bin_weight}")
+        is_slal_clip = torch.tensor([n.lower().startswith("slal") for n in motion.names], dtype=torch.bool, device=dev)
+        is_slal_bin = is_slal_clip[motion.bin_clip]
+        bin_w = torch.where(is_slal_bin, torch.full((motion.num_bins,), float(slal_bin_weight), device=dev), torch.ones(motion.num_bins, device=dev))
+        w_sum = float(bin_w.sum().item())
+        self.bin_prior = (bin_w / w_sum) if w_sum > 0.0 else torch.full((motion.num_bins,), 1.0 / motion.num_bins, device=dev)
+        self.bin_w_avg = self.bin_prior.clone()
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.failed_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.mix_min_height = float(mix_min_height)
@@ -197,12 +220,33 @@ class TrackingSim:
             jvel = jvel.index_select(1, self.canon_joint_ids)
         return (p, R, vel[:, :3], vel[:, 3:6], jpos, jvel)
 
+    def contact_forces_w(self) -> torch.Tensor | None:
+        """World-frame net contact forces ``(N, num_bodies, 3)`` in Newtons when ``enable_contact_sensor=True``."""
+        if self.contact_sensor is None:
+            return None
+        d = self.contact_sensor.data
+        if d.net_forces_w is not None:
+            return d.net_forces_w.torch
+        if d.net_normal_forces_w is not None:
+            return d.net_normal_forces_w.torch
+        return None
+
+    def contact_body_names(self) -> list[str]:
+        """Body names corresponding to axis 1 of :meth:`contact_forces_w`."""
+        if self.contact_sensor is None:
+            return []
+        names = getattr(self.contact_sensor, "sensor_names", None)
+        if names:
+            return list(names)
+        return list(self.robot.body_names)
+
     # ------------------------------------------------------------------ reset
     def sample_frames(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
         m = self.motion
-        soft = torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
+        raw_soft = self.bin_prior * torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
+        soft = raw_soft / raw_soft.sum().clamp(min=1e-12)
         self.bin_w_avg.mul_(0.999).add_(0.001 * soft)
-        probs = 0.5 / m.num_bins + 0.4 * soft + 0.1 * self.bin_w_avg / self.bin_w_avg.sum()
+        probs = 0.5 * self.bin_prior + 0.4 * soft + 0.1 * self.bin_w_avg / self.bin_w_avg.sum().clamp(min=1e-12)
         bins = torch.multinomial(probs, n, replacement=True)
         start = m.bin_start[bins]
         end = torch.minimum(start + 50, m.clip_end[m.bin_clip[bins]])  # keep >= 1 step before the clip end

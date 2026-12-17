@@ -111,6 +111,7 @@ class MotionLib:
             self.frame_bin[s:e] = b
         all_f = torch.arange(self.num_frames, device=device)
         self.valid_trans_frames = all_f[all_f < self.clip_end[self.clip_id]]
+        self._amp_trans_cdf: torch.Tensor | None = None
         self._horizon_valid_cache: dict[int, torch.Tensor] = {}
 
     @staticmethod
@@ -231,6 +232,58 @@ class MotionLib:
     def ref_state(self, f: torch.Tensor):
         return self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.qd[f]
 
+    def set_amp_sampling_weights(
+        self,
+        *,
+        slal_weight: float = 1.0,
+        getup_weight: float = 1.0,
+    ) -> dict[str, float]:
+        """Configure weighted sampling for :meth:`sample_amp_transitions` (e.g. downweight tiled SLAL loops).
+
+        Returns effective sampling fractions ``{"slal_frac", "getup_frac", "other_frac"}``.
+        """
+        if slal_weight < 0.0 or getup_weight < 0.0:
+            raise ValueError(f"AMP sampling weights must be >= 0, got slal={slal_weight}, getup={getup_weight}")
+        valid = getattr(self, "valid_trans_frames", None)
+        if valid is None:
+            all_f = torch.arange(self.num_frames, device=self.root_p.device)
+            valid = all_f[all_f < self.clip_end[self.clip_id]]
+            self.valid_trans_frames = valid
+        if valid.numel() == 0:
+            raise ValueError("MotionLib has no valid consecutive frame pairs for AMP transitions")
+
+        dev = valid.device
+        is_slal_clip = torch.tensor([n.lower().startswith("slal") for n in self.names], dtype=torch.bool, device=dev)
+        is_getup_clip = torch.tensor(
+            [(not n.lower().startswith("slal")) and ("getup" in n.lower()) for n in self.names],
+            dtype=torch.bool,
+            device=dev,
+        )
+        w_clip = torch.ones(len(self.names), dtype=torch.float64, device=dev)
+        w_clip = torch.where(is_slal_clip, torch.full_like(w_clip, float(slal_weight)), w_clip)
+        w_clip = torch.where(is_getup_clip, torch.full_like(w_clip, float(getup_weight)), w_clip)
+
+        vcid = self.clip_id[valid]
+        w_frame = w_clip[vcid]
+        w_sum = float(w_frame.sum().item())
+        if w_sum <= 0.0:
+            raise ValueError("Total AMP transition sampling weight is zero")
+
+        if slal_weight == 1.0 and getup_weight == 1.0:
+            self._amp_trans_cdf = None
+        else:
+            cdf = torch.cumsum(w_frame, dim=0) / w_sum
+            cdf[-1] = 1.0
+            self._amp_trans_cdf = cdf
+
+        slal_w = float(w_frame[is_slal_clip[vcid]].sum().item()) / w_sum
+        getup_w = float(w_frame[is_getup_clip[vcid]].sum().item()) / w_sum
+        return {
+            "slal_frac": slal_w,
+            "getup_frac": getup_w,
+            "other_frac": max(0.0, 1.0 - slal_w - getup_w),
+        }
+
     def sample_amp_transitions(self, B: int, generator: torch.Generator | None = None) -> torch.Tensor:
         """Sample ``B`` intra-clip consecutive expert transitions ``[phi(f), phi(f+1)]`` of shape ``(B, 220)``."""
         from .mdp import amp_transition_features
@@ -242,7 +295,14 @@ class MotionLib:
             self.valid_trans_frames = valid
         if valid.numel() == 0:
             raise ValueError("MotionLib has no valid consecutive frame pairs for AMP transitions")
-        if generator is None:
+        cdf = getattr(self, "_amp_trans_cdf", None)
+        if cdf is not None:
+            if generator is None:
+                u = torch.rand(B, device=valid.device, dtype=torch.float64)
+            else:
+                u = torch.rand(B, device=valid.device, dtype=torch.float64, generator=generator)
+            idx = torch.searchsorted(cdf, u, right=False).clamp(max=valid.numel() - 1)
+        elif generator is None:
             idx = torch.randint(0, valid.numel(), (B,), device=valid.device)
         else:
             idx = torch.randint(0, valid.numel(), (B,), device=valid.device, generator=generator)
@@ -295,6 +355,86 @@ class MotionLib:
                     idx2 = torch.randint(0, valid.numel(), (B,), device=valid.device, generator=generator)
                 f = torch.where(same, valid[idx2], f)
         return f
+
+    def sample_cross_height_horizon_frames(
+        self,
+        B: int,
+        horizon: int,
+        *,
+        source_pz: torch.Tensor | None = None,
+        source_f: torch.Tensor | None = None,
+        low_height: float = 0.50,
+        high_height: float = 0.65,
+        cross_prob: float = 0.50,
+        exclude_clip: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Sample ``B`` valid target frames with stratified cross-height pairing (low <-> high).
+
+        With probability ``cross_prob``:
+          - low-posture sources (``pz < low_height``, e.g. kneeling/all-fours/supine) are paired
+            with high-posture targets (``pz > high_height``, e.g. standing/walking/running);
+          - high-posture sources (``pz > high_height``) are paired with low-posture targets
+            (``pz < low_height``).
+        All remaining entries (or when a height bucket is empty in the library) fall back to
+        uniform :meth:`sample_valid_horizon_frames`.
+        """
+        f_unif = self.sample_valid_horizon_frames(B, horizon, exclude_clip=exclude_clip, generator=generator)
+        if cross_prob <= 0.0 or (source_pz is None and source_f is None):
+            return f_unif
+        if source_pz is None:
+            assert source_f is not None
+            pz_src = self.root_p[source_f][..., 2]
+        else:
+            pz_src = source_pz
+
+        hcache = getattr(self, "_cross_height_cache", None)
+        if hcache is None:
+            hcache = {}
+            self._cross_height_cache = hcache
+        key = (int(horizon), round(float(low_height), 4), round(float(high_height), 4))
+        buckets = hcache.get(key)
+        if buckets is None:
+            valid = self._horizon_valid_cache[int(horizon)]
+            pz_v = self.root_p[valid][..., 2]
+            v_low = valid[pz_v < float(low_height)]
+            v_high = valid[pz_v > float(high_height)]
+            buckets = (v_low, v_high)
+            hcache[key] = buckets
+        v_low, v_high = buckets
+
+        dev = f_unif.device
+        if generator is None:
+            do_cross = torch.rand(B, device=dev) < float(cross_prob)
+        else:
+            do_cross = torch.rand(B, device=dev, generator=generator) < float(cross_prob)
+
+        def _draw_bucket(bucket: torch.Tensor) -> torch.Tensor:
+            if generator is None:
+                i1 = torch.randint(0, bucket.numel(), (B,), device=dev)
+            else:
+                i1 = torch.randint(0, bucket.numel(), (B,), device=dev, generator=generator)
+            fb = bucket[i1]
+            if exclude_clip is not None and len(self.names) > 1:
+                same = self.clip_id[fb] == exclude_clip
+                if same.any():
+                    if generator is None:
+                        i2 = torch.randint(0, bucket.numel(), (B,), device=dev)
+                    else:
+                        i2 = torch.randint(0, bucket.numel(), (B,), device=dev, generator=generator)
+                    fb = torch.where(same, bucket[i2], fb)
+            return fb
+
+        f_out = f_unif
+        if v_high.numel() > 0:
+            want_high = do_cross & (pz_src < float(low_height))
+            if want_high.any():
+                f_out = torch.where(want_high, _draw_bucket(v_high), f_out)
+        if v_low.numel() > 0:
+            want_low = do_cross & (pz_src > float(high_height))
+            if want_low.any():
+                f_out = torch.where(want_low, _draw_bucket(v_low), f_out)
+        return f_out
 
 
 def _gradient(x: torch.Tensor, dt: float) -> torch.Tensor:

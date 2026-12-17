@@ -97,6 +97,46 @@ parser.add_argument("--amp_gp_weight", type=float, default=5.0, help="R1 gradien
 parser.add_argument("--amp_logit_reg", type=float, default=0.01, help="last-layer L2 weight reg for AMP discriminator")
 parser.add_argument("--amp_warmup_iters", type=int, default=500,
                     help="iterations to train AMP discriminator before enabling AMP/mixup gradients on policy")
+# ---------------- Route 1-v2: Goal-Reaching Transition & Balanced AMP/Reset Sampling ----------------
+parser.add_argument("--reset_amp", action="store_true",
+                    help="with --init_from, skip loading amp_disc/mix_critic/trans_critic so a fresh discriminator trains from scratch")
+parser.add_argument("--trans_goal_reaching", action="store_true",
+                    help="use wide-capture goal-reaching reward directly toward target f_b on transition rollouts")
+parser.add_argument("--trans_amp_weight", type=float, default=None,
+                    help="AMP style reward weight on transition rollouts (defaults to --amp_weight)")
+parser.add_argument("--trans_alive_weight", type=float, default=None,
+                    help="survival bonus weight on transition rollouts (defaults to --mix_alive_weight)")
+parser.add_argument("--trans_semantic_weight", type=float, default=None,
+                    help="goal-reaching semantic weight on transition rollouts (defaults to --mix_semantic_weight)")
+parser.add_argument("--mix_hard_switch_prob", type=float, default=0.0,
+                    help="fraction of transition rollouts using fast/hard switch (t0=0, ramp_len in [0, 6])")
+parser.add_argument("--mix_cross_height_prob", type=float, default=0.0,
+                    help="probability of stratified cross-height pairing (low <-> high) in transition & sim_mix rollouts")
+parser.add_argument("--mix_low_height", type=float, default=0.50,
+                    help="pelvis height threshold (m) defining low/kneeling/floor postures for cross-height pairing")
+parser.add_argument("--mix_high_height", type=float, default=0.65,
+                    help="pelvis height threshold (m) defining upright/walking postures for cross-height pairing")
+parser.add_argument("--amp_slal_weight", type=float, default=1.0,
+                    help="sampling weight for SLAL (slal*) frames in AMP real transitions (e.g. 0.0 or 0.05)")
+parser.add_argument("--amp_getup_weight", type=float, default=1.0,
+                    help="sampling weight for non-SLAL get-up (*getup*) frames in AMP real transitions (e.g. 1.5)")
+parser.add_argument("--slal_bin_weight", type=float, default=1.0,
+                    help="reset bin prior weight for SLAL (slal*) clips in TrackingSim (e.g. 0.35)")
+# ---------------- Route 1-v3: Soft-Contact / Low-Impact Regularization ----------------
+parser.add_argument("--mix_impact_weight", type=float, default=0.0,
+                    help="near-ground support slam velocity + contact rebound acceleration penalty weight on mixup rollouts")
+parser.add_argument("--mix_nonfoot_impact_scale", type=float, default=2.0,
+                    help="multiplier for non-foot tracked bodies (wrists/elbows/knees/torso/pelvis) in mix_impact_weight")
+parser.add_argument("--mix_grf_weight", type=float, default=0.0,
+                    help="net GRF (root acceleration excess) + ballistic vertical speed limiter weight on mixup rollouts")
+parser.add_argument("--mix_effort_weight", type=float, default=0.0,
+                    help="analytical PD torque saturation + joint acceleration excess penalty weight on mixup rollouts")
+parser.add_argument("--mix_impact_cap", type=float, default=1.5,
+                    help="smooth tanh upper cap (pre-dt) on total mix_impact_grf_penalty to prevent early-termination exploits")
+parser.add_argument("--mix_action_rate_scale", type=float, default=1.0,
+                    help="multiplier on w_action_rate specifically for mixup/transition rollouts (default 1.0)")
+parser.add_argument("--trans_alpha_gate", action="store_true",
+                    help="blend transition goal-reaching reward with mix_semantic_reward via alpha_seq so ramps do not rush")
 add_launcher_args(parser)
 args = parser.parse_args()
 if args.decoupled_goal:
@@ -122,6 +162,28 @@ if len(_raw_mix_probs) != 3 or any(p < 0.0 for p in _raw_mix_probs) or sum(_raw_
     raise ValueError(f"Invalid --mix_mode_probs: {args.mix_mode_probs!r}; expected 3 non-negative floats")
 _mix_prob_sum = sum(_raw_mix_probs)
 mix_mode_probs = tuple(p / _mix_prob_sum for p in _raw_mix_probs)
+if not (0.0 <= args.mix_hard_switch_prob <= 1.0):
+    raise ValueError(f"--mix_hard_switch_prob must be in [0, 1], got {args.mix_hard_switch_prob}")
+if not (0.0 <= args.mix_cross_height_prob <= 1.0):
+    raise ValueError(f"--mix_cross_height_prob must be in [0, 1], got {args.mix_cross_height_prob}")
+if args.amp_slal_weight < 0.0 or args.amp_getup_weight < 0.0 or args.slal_bin_weight < 0.0:
+    raise ValueError("--amp_slal_weight, --amp_getup_weight, and --slal_bin_weight must be >= 0")
+if (
+    args.mix_impact_weight < 0.0
+    or args.mix_grf_weight < 0.0
+    or args.mix_effort_weight < 0.0
+    or args.mix_nonfoot_impact_scale < 0.0
+    or args.mix_impact_cap < 0.0
+    or args.mix_action_rate_scale < 0.0
+):
+    raise ValueError("Impact/GRF/effort regularization weights, scales, and cap must be >= 0")
+_use_impact_reg = (args.mix_impact_weight > 0.0) or (args.mix_grf_weight > 0.0) or (args.mix_effort_weight > 0.0)
+trans_amp_weight = args.amp_weight if args.trans_amp_weight is None else float(args.trans_amp_weight)
+trans_alive_weight = args.mix_alive_weight if args.trans_alive_weight is None else float(args.trans_alive_weight)
+trans_semantic_weight = args.mix_semantic_weight if args.trans_semantic_weight is None else float(args.trans_semantic_weight)
+args.trans_amp_weight = trans_amp_weight
+args.trans_alive_weight = trans_alive_weight
+args.trans_semantic_weight = trans_semantic_weight
 
 import torch
 import torch.nn as nn
@@ -172,6 +234,12 @@ _use_z_noise = args.latent_mode == "sphere" and args.z_noise_cos > 0.0
 _use_mix = args.mix_frac > 0.0
 _use_amp = _use_mix or args.track_amp_weight > 0.0
 _use_mix_critic = _use_mix and (not args.no_critic) and (not args.no_mix_critic)
+_use_trans_critic = _use_mix_critic and (
+    args.trans_goal_reaching
+    or (trans_amp_weight != args.amp_weight)
+    or (trans_alive_weight != args.mix_alive_weight)
+    or (trans_semantic_weight != args.mix_semantic_weight)
+)
 _log_mix_cols = _use_amp or args.sim_mix_frac > 0.0
 B_mix = min(args.pi_batch - 1, max(1, int(round(args.pi_batch * args.mix_frac)))) if _use_mix else 0
 B_track = args.pi_batch - B_mix
@@ -203,6 +271,14 @@ motion = (
     if args.motion_file
     else MotionLib.from_dir(args.motion_dir, kin, dev, heading_mode=args.heading_mode, decoupled_goal=args.decoupled_goal)
 )
+if args.amp_slal_weight != 1.0 or args.amp_getup_weight != 1.0:
+    amp_w_info = motion.set_amp_sampling_weights(slal_weight=args.amp_slal_weight, getup_weight=args.amp_getup_weight)
+    print(
+        f"[amp_sampling] slal_w={args.amp_slal_weight} getup_w={args.amp_getup_weight} -> "
+        f"slal={100.0 * amp_w_info['slal_frac']:.1f}% getup={100.0 * amp_w_info['getup_frac']:.1f}% "
+        f"other={100.0 * amp_w_info['other_frac']:.1f}%",
+        flush=True,
+    )
 mdp = MDP(
     kin,
     motion,
@@ -214,12 +290,14 @@ Hh, HZ = args.hist, args.horizon
 CRITIC_IN = critic_in_dim(num_passive=num_passive, xi_dim=xi_dim, wm_goal_dim=WM_GOAL_DIM)
 V_MAX = MAX_STEP_REWARD / (1 - args.gamma)
 V_MIX_MAX = (args.amp_weight + args.mix_alive_weight + args.mix_semantic_weight) * CONTROL_DT / (1 - args.gamma)
+V_TRANS_MAX = (trans_amp_weight + trans_alive_weight + trans_semantic_weight) * CONTROL_DT / (1 - args.gamma)
 
 wm = WorldModel(heading_mode=args.heading_mode, num_passive=num_passive, xi_dim=xi_dim).to(dev)
 pi = Policy(OBS_DIM, ACTOR_GOAL_DIM, hist=Hh, z_dim=args.z_dim, latent_mode=args.latent_mode).to(dev)
 critic = Critic(CRITIC_IN).to(dev)
 amp_disc = AMPDiscriminator(AMP_TRANS_DIM).to(dev) if _use_amp else None
 mix_critic = MixCritic(mix_critic_in_dim(num_passive=num_passive, xi_dim=xi_dim, z_dim=args.z_dim)).to(dev) if _use_mix_critic else None
+trans_critic = MixCritic(mix_critic_in_dim(num_passive=num_passive, xi_dim=xi_dim, z_dim=args.z_dim)).to(dev) if _use_trans_critic else None
 
 
 def build_optimizers(module: nn.Module, betas=(0.9, 0.999)) -> list[torch.optim.Optimizer]:
@@ -252,6 +330,7 @@ opt_pi = build_optimizers(pi, betas=(0.9, 0.95))
 opt_v = build_optimizers(critic)
 opt_amp = [torch.optim.Adam(amp_disc.parameters(), lr=args.amp_lr, betas=(0.9, 0.999))] if amp_disc is not None else []
 opt_mix_v = build_optimizers(mix_critic) if mix_critic is not None else []
+opt_trans_v = build_optimizers(trans_critic) if trans_critic is not None else []
 
 
 def _check_ckpt_compat(ck_a: dict, label: str):
@@ -285,6 +364,11 @@ if args.resume:
         if "opt_mix_v" in ck:
             for o, sd in zip(opt_mix_v, ck["opt_mix_v"]):
                 o.load_state_dict(sd)
+    if trans_critic is not None and "trans_critic" in ck:
+        trans_critic.load_state_dict(ck["trans_critic"])
+        if "opt_trans_v" in ck:
+            for o, sd in zip(opt_trans_v, ck["opt_trans_v"]):
+                o.load_state_dict(sd)
     start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
 elif args.init_from:
     ck = torch.load(args.init_from, map_location=dev)
@@ -293,11 +377,15 @@ elif args.init_from:
     pi.load_state_dict(ck["pi"])
     if "critic" in ck:
         critic.load_state_dict(ck["critic"])
-    if amp_disc is not None and "amp_disc" in ck:
-        amp_disc.load_state_dict(ck["amp_disc"])
-    if mix_critic is not None and "mix_critic" in ck:
-        mix_critic.load_state_dict(ck["mix_critic"])
-    print(f"[init_from] Loaded weights from {args.init_from} (src iter={ck.get('iteration', '?')})", flush=True)
+    if not args.reset_amp:
+        if amp_disc is not None and "amp_disc" in ck:
+            amp_disc.load_state_dict(ck["amp_disc"])
+        if mix_critic is not None and "mix_critic" in ck:
+            mix_critic.load_state_dict(ck["mix_critic"])
+        if trans_critic is not None and "trans_critic" in ck:
+            trans_critic.load_state_dict(ck["trans_critic"])
+    reset_tag = " (fresh amp_disc/mix_critic)" if args.reset_amp else ""
+    print(f"[init_from] Loaded weights from {args.init_from} (src iter={ck.get('iteration', '?')}){reset_tag}", flush=True)
 
 
 def _wm_rollout(s, a, xi):
@@ -441,16 +529,34 @@ def sample_valid_starts(B: int):
     return cat(starts), cat(hists)
 
 
-def build_mixup_plan(f_a0: torch.Tensor, refresh_mix: torch.Tensor | None) -> dict[str, torch.Tensor]:
+def build_mixup_plan(
+    f_a0: torch.Tensor,
+    S0_mx,
+    refresh_mix: torch.Tensor | None,
+) -> dict[str, torch.Tensor]:
     """Vectorized SLERP-blend / SLERP-transition / sphere-prior latent schedule for ``B_mix`` rollouts."""
     bm = f_a0.shape[0]
     p_blend, p_trans, _ = mix_mode_probs
-    f_b0 = motion.sample_valid_horizon_frames(bm, HZ, exclude_clip=motion.clip_id[f_a0])
     u_mode = torch.rand(bm, device=dev)
     is_blend = u_mode < p_blend
     is_trans = (u_mode >= p_blend) & (u_mode < p_blend + p_trans)
     is_prior = u_mode >= (p_blend + p_trans)
     is_slerp = ~is_prior
+
+    f_b_unif = motion.sample_valid_horizon_frames(bm, HZ, exclude_clip=motion.clip_id[f_a0])
+    if args.mix_cross_height_prob > 0.0:
+        f_b_cross = motion.sample_cross_height_horizon_frames(
+            bm,
+            HZ,
+            source_pz=S0_mx[0][..., 2],
+            low_height=args.mix_low_height,
+            high_height=args.mix_high_height,
+            cross_prob=args.mix_cross_height_prob,
+            exclude_clip=motion.clip_id[f_a0],
+        )
+        f_b0 = torch.where(is_trans, f_b_cross, f_b_unif)
+    else:
+        f_b0 = f_b_unif
 
     steps = torch.arange(HZ, device=dev)
     ts = steps.float().unsqueeze(1)  # (HZ, 1)
@@ -459,7 +565,16 @@ def build_mixup_plan(f_a0: torch.Tensor, refresh_mix: torch.Tensor | None) -> di
     ramp_lo = max(2, HZ // 4)
     ramp_hi = max(ramp_lo + 1, (2 * HZ) // 3)
     ramp_len = torch.randint(ramp_lo, ramp_hi, (1, bm), device=dev).float()
-    alpha_trans = ((ts - t0) / ramp_len).clamp(0.0, 1.0)
+    if args.mix_hard_switch_prob > 0.0:
+        is_hard = torch.rand(1, bm, device=dev) < args.mix_hard_switch_prob
+        hard_len = torch.randint(0, 7, (1, bm), device=dev).float()
+        t0 = torch.where(is_hard, torch.zeros_like(t0), t0)
+        ramp_len = torch.where(is_hard, hard_len, ramp_len)
+    alpha_trans = torch.where(
+        ramp_len <= 0.0,
+        (ts >= t0).float(),
+        ((ts - t0) / ramp_len.clamp(min=1.0)).clamp(0.0, 1.0),
+    )
     # Prior mode: 50% constant random z from t=0, 50% smooth transition from z_A to random z
     prior_const = (torch.rand(1, bm, device=dev) < 0.5).expand(HZ, bm)
     alpha_prior = torch.where(prior_const, torch.ones_like(alpha_trans), alpha_trans)
@@ -508,6 +623,7 @@ def build_mixup_plan(f_a0: torch.Tensor, refresh_mix: torch.Tensor | None) -> di
         "f_a_next": f_a_next,
         "f_b_next": f_b_next,
         "sem_mask": is_slerp.unsqueeze(0).float(),
+        "is_trans": is_trans,
         "z_lo": z_lo,
         "z_hi": z_hi,
         "r22_lo": r22_lo,
@@ -528,12 +644,13 @@ def _flatten_state_seq(Ss_list, sl=None):
 
 
 def _update_critic_gae(crit_net, crit_opts, X, rews, dones, v_max: float):
+    H_seq = rews.shape[0]
     crit_net.norm.update(X)
     with torch.no_grad():
         V = crit_net(X).clamp(max=v_max)
         R = V[-1]
         targets = []
-        for t in range(HZ - 1, -1, -1):
+        for t in range(H_seq - 1, -1, -1):
             R = rews[t] + args.gamma * (1 - dones[t]) * ((1 - args.lam) * V[t + 1] + args.lam * R)
             targets.append(R)
         targets = torch.stack(targets[::-1]).clamp(max=v_max)
@@ -555,7 +672,10 @@ def _update_critic_gae(crit_net, crit_opts, X, rews, dones, v_max: float):
 def policy_update(it: int):
     if PROFILE:
         torch.cuda.synchronize(); tq0 = time.time()
-    s, h = sample_valid_starts(args.pi_batch)
+    B = args.pi_batch
+    amp_active = _use_amp and (it >= args.amp_warmup_iters)
+    mix_active = _use_mix and amp_active
+    s, h = sample_valid_starts(B)
     S = unflatten_state(s["s"], num_passive=num_passive)
     xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
     xi_n = normalize_xi(xi)
@@ -568,10 +688,9 @@ def policy_update(it: int):
         set_requires_grad(amp_disc, False)
     if mix_critic is not None:
         set_requires_grad(mix_critic, False)
+    if trans_critic is not None:
+        set_requires_grad(trans_critic, False)
 
-    B = args.pi_batch
-    amp_active = _use_amp and (it >= args.amp_warmup_iters)
-    mix_active = _use_mix and amp_active
     S0 = S
     refresh_mask = sample_zoh_refresh_mask(B, HZ, z_hold_choices, dev).unsqueeze(-1) if _use_zoh else None
     noise_curr = z_noise_cos_at(it, args.z_noise_cos, args.wm_only_iters, args.z_noise_warmup_iters)
@@ -582,6 +701,8 @@ def policy_update(it: int):
     mix_amp_log = torch.zeros((), device=dev)
     mix_sem_log = torch.zeros((), device=dev)
     mix_surv_log = torch.zeros((), device=dev)
+    mix_imp_log = torch.zeros((), device=dev)
+    trans_sem_log = torch.zeros((), device=dev)
     imag_fake_trans: torch.Tensor | None = None
 
     if mix_active:
@@ -591,8 +712,9 @@ def policy_update(it: int):
         gw_tr = gw_tr0
         z_tr = torch.zeros(B_track, args.z_dim, device=dev)
         refresh_mix = refresh_mask[:, B_track:] if _use_zoh else None
-        plan = build_mixup_plan(f[B_track:], refresh_mix)
+        plan = build_mixup_plan(f[B_track:], _slice_state(S0, slice(B_track, None)), refresh_mix)
         z_mix_seq = plan["z_seq"]
+        is_trans_mx = plan["is_trans"]
 
         Ss, As, Aps, Fs_tr, Gws_tr = [], [], [], [], []
         for t in range(HZ):
@@ -606,8 +728,9 @@ def policy_update(it: int):
         S_all = _flatten_state_seq(Ss)
         fk_all = kin.forward(S_all[0], S_all[1], S_all[2], S_all[3], S_all[4][..., :NUM_J], S_all[5][..., :NUM_J])
         with torch.no_grad():
-            bp0 = kin.forward(S0[0], S0[1], S0[2], S0[3], S0[4][..., :NUM_J], S0[5][..., :NUM_J])[0]
+            bp0, _, bv0, _ = kin.forward(S0[0], S0[1], S0[2], S0[3], S0[4][..., :NUM_J], S0[5][..., :NUM_J])
         bp_seq = fk_all[0].view(HZ, B, 14, 3)
+        bv_seq = fk_all[2].view(HZ, B, 14, 3)
         S_prev_all = tuple(
             torch.cat((S0[i].unsqueeze(0), torch.stack([St[i] for St in Ss[:-1]], 0)), 0).flatten(0, 1)
             for i in range(6)
@@ -642,23 +765,68 @@ def policy_update(it: int):
         S_mx = _flatten_state_seq(Ss, slice(B_track, None))
         a_mx_all = torch.stack(As)[:, B_track:].reshape(-1, NUM_J)
         ap_mx_all = torch.stack(Aps)[:, B_track:].reshape(-1, NUM_J)
-        r_mx_amp = args.amp_weight * r_amp[:, B_track:]
-        r_mx_reg = mdp.mix_reg_penalty(S_mx, a_mx_all, ap_mx_all).view(HZ, B_mix)
-        if args.mix_semantic_weight > 0.0 and args.mix_semantic_mode != "none":
-            r_mx_sem = (
-                args.mix_semantic_weight
-                * mdp.mix_semantic_reward(
-                    S_mx,
-                    plan["f_a_next"].reshape(-1),
-                    plan["f_b_next"].reshape(-1),
-                    plan["alpha_seq"].reshape(-1),
-                    mode=args.mix_semantic_mode,
-                ).view(HZ, B_mix)
-                * plan["sem_mask"]
+        is_trans_col = is_trans_mx.unsqueeze(0)  # (1, B_mix)
+        w_amp_mx = torch.where(is_trans_col, trans_amp_weight, args.amp_weight)
+        w_alive_mx = torch.where(is_trans_col, trans_alive_weight, args.mix_alive_weight)
+        r_mx_amp = w_amp_mx * r_amp[:, B_track:]
+        r_mx_reg = mdp.mix_reg_penalty(
+            S_mx, a_mx_all, ap_mx_all, action_rate_scale=args.mix_action_rate_scale
+        ).view(HZ, B_mix)
+        if _use_impact_reg:
+            S_prev_mx = tuple(
+                torch.cat((S0[i][B_track:].unsqueeze(0), torch.stack([St[i][B_track:] for St in Ss[:-1]], 0)), 0).flatten(0, 1)
+                for i in range(6)
             )
+            bp_prev_mx = torch.cat((bp0[B_track:].unsqueeze(0), bp_seq[:-1, B_track:]), 0).reshape(-1, 14, 3)
+            bv_prev_mx = torch.cat((bv0[B_track:].unsqueeze(0), bv_seq[:-1, B_track:]), 0).reshape(-1, 14, 3)
+            bp_mx = bp_seq[:, B_track:].reshape(-1, 14, 3)
+            bv_mx = bv_seq[:, B_track:].reshape(-1, 14, 3)
+            xi_mx_all = xi[B_track:].unsqueeze(0).expand(HZ, -1, -1).reshape(-1, xi.shape[-1])
+            r_mx_imp, imp_terms = mdp.mix_impact_grf_penalty(
+                S_prev_mx,
+                bp_prev_mx,
+                bv_prev_mx,
+                S_mx,
+                bp_mx,
+                bv_mx,
+                a_mx_all,
+                xi_mx_all,
+                w_impact=args.mix_impact_weight,
+                w_grf=args.mix_grf_weight,
+                w_effort=args.mix_effort_weight,
+                non_foot_scale=args.mix_nonfoot_impact_scale,
+                cap=args.mix_impact_cap,
+            )
+            r_mx_reg = r_mx_reg + r_mx_imp.view(HZ, B_mix)
+            mix_imp_log = imp_terms["capped"].mean()
+        r_mx_sem_raw = torch.zeros(HZ, B_mix, device=dev)
+        if args.mix_semantic_weight > 0.0 and args.mix_semantic_mode != "none":
+            r_mx_sem_raw = mdp.mix_semantic_reward(
+                S_mx,
+                plan["f_a_next"].reshape(-1),
+                plan["f_b_next"].reshape(-1),
+                plan["alpha_seq"].reshape(-1),
+                mode=args.mix_semantic_mode,
+            ).view(HZ, B_mix)
+        if args.trans_goal_reaching and trans_semantic_weight > 0.0:
+            r_trans_raw = mdp.mix_transition_reward(S_mx, plan["f_b_next"].reshape(-1)).view(HZ, B_mix)
+            if args.trans_alpha_gate:
+                r_trans_eff = plan["alpha_seq"] * r_trans_raw + (1.0 - plan["alpha_seq"]) * r_mx_sem_raw
+            else:
+                r_trans_eff = r_trans_raw
+            r_mx_sem = torch.where(
+                is_trans_col,
+                trans_semantic_weight * r_trans_eff,
+                args.mix_semantic_weight * r_mx_sem_raw * plan["sem_mask"],
+            )
+            if is_trans_mx.any():
+                trans_sem_log = (r_trans_eff[:, is_trans_mx].detach() / CONTROL_DT).mean()
         else:
-            r_mx_sem = torch.zeros(HZ, B_mix, device=dev)
-        r_mx = r_mx_amp + args.mix_alive_weight * CONTROL_DT + r_mx_reg + r_mx_sem
+            w_sem_mx = torch.where(is_trans_col, trans_semantic_weight, args.mix_semantic_weight)
+            r_mx_sem = w_sem_mx * r_mx_sem_raw * plan["sem_mask"]
+            if is_trans_mx.any():
+                trans_sem_log = (r_mx_sem_raw[:, is_trans_mx].detach() / CONTROL_DT).mean()
+        r_mx = r_mx_amp + w_alive_mx * CONTROL_DT + r_mx_reg + r_mx_sem
         d_mx = mdp.mix_soft_termination(
             S_mx,
             z_lo=plan["z_lo"].reshape(-1),
@@ -671,14 +839,22 @@ def policy_update(it: int):
         c_mx = alive_mx[-1]
         rews_mx, dones_mx = r_mx.detach(), d_mx.detach()
         if mix_critic is not None:
-            J_mx = J_mx + (args.gamma**HZ) * c_mx * mix_critic(
-                _mix_critic_input(_slice_state(S, slice(B_track, None)), xi_n[B_track:], z_mix_seq[-1].detach())
-            ).clamp(max=V_MIX_MAX)
+            X_term_mx = _mix_critic_input(_slice_state(S, slice(B_track, None)), xi_n[B_track:], z_mix_seq[-1].detach())
+            v_mix_term = mix_critic(X_term_mx).clamp(max=V_MIX_MAX)
+            if trans_critic is not None:
+                v_trans_term = trans_critic(X_term_mx).clamp(max=V_TRANS_MAX)
+                v_term_mx = torch.where(is_trans_mx, v_trans_term, v_mix_term)
+            else:
+                v_term_mx = v_mix_term
+            J_mx = J_mx + (args.gamma**HZ) * c_mx * v_term_mx
 
         loss = -(J_tr.sum() + J_mx.sum()) / float(B)
         c = c_tr
         mix_amp_log = (r_amp[:, B_track:].detach() / CONTROL_DT).mean()
-        mix_sem_log = (r_mx_sem.detach() / max(args.mix_semantic_weight, 1e-6) / CONTROL_DT).mean() if args.mix_semantic_weight > 0 else torch.zeros((), device=dev)
+        if args.trans_goal_reaching:
+            mix_sem_log = trans_sem_log
+        elif args.mix_semantic_weight > 0:
+            mix_sem_log = (r_mx_sem.detach() / max(args.mix_semantic_weight, 1e-6) / CONTROL_DT).mean()
         mix_surv_log = c_mx.mean().detach()
     else:
         g, gw0 = motion.goal(f, S[0], S[1])
@@ -747,6 +923,8 @@ def policy_update(it: int):
         set_requires_grad(amp_disc, True)
     if mix_critic is not None:
         set_requires_grad(mix_critic, True)
+    if trans_critic is not None:
+        set_requires_grad(trans_critic, True)
 
     # ---------------- critic: GAE(lambda) targets over the imagined transitions ----------------
     v_loss = torch.zeros((), device=dev)
@@ -771,7 +949,16 @@ def policy_update(it: int):
                     xi_mc = xi_n[B_track:].unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
                     z_mc = torch.cat((z_mix_seq.detach(), z_mix_seq[-1:].detach()), 0).flatten(0, 1)
                     X_mx = mix_critic_input_c(S_mc, xi_mc, z_mc).view(HZ + 1, B_mix, -1)
-                _update_critic_gae(mix_critic, opt_mix_v, X_mx, rews_mx, dones_mx, V_MIX_MAX)
+                if trans_critic is not None:
+                    non_tr = ~is_trans_mx
+                    if non_tr.any():
+                        _update_critic_gae(mix_critic, opt_mix_v, X_mx[:, non_tr], rews_mx[:, non_tr], dones_mx[:, non_tr], V_MIX_MAX)
+                    if is_trans_mx.any():
+                        _update_critic_gae(
+                            trans_critic, opt_trans_v, X_mx[:, is_trans_mx], rews_mx[:, is_trans_mx], dones_mx[:, is_trans_mx], V_TRANS_MAX
+                        )
+                else:
+                    _update_critic_gae(mix_critic, opt_mix_v, X_mx, rews_mx, dones_mx, V_MIX_MAX)
         else:
             with torch.no_grad():
                 S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
@@ -795,6 +982,7 @@ def policy_update(it: int):
         mix_amp_log,
         mix_sem_log,
         mix_surv_log,
+        mix_imp_log,
         imag_fake_trans,
     )
 
@@ -811,6 +999,7 @@ with launch_simulation(sim_cfg, args):
         randomize_head_shell=randomize_head_shell,
         sim_mix_frac=args.sim_mix_frac,
         mix_min_height=args.mix_min_height,
+        slal_bin_weight=args.slal_bin_weight,
     )
     buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, state_dim=state_dim, xi_dim=xi_dim)
     obs_hist = torch.zeros(args.num_envs, Hh, OBS_DIM, device=dev)
@@ -828,7 +1017,7 @@ with launch_simulation(sim_cfg, args):
         sim_mix_zprior = sample_sphere_prior((n_sim_mix, args.z_dim), dev)
 
     @torch.no_grad()
-    def _refresh_sim_mix_plans(fresh_mix: torch.Tensor, f_mix_a: torch.Tensor):
+    def _refresh_sim_mix_plans(fresh_mix: torch.Tensor, f_mix_a: torch.Tensor, pz_curr: torch.Tensor):
         ids = fresh_mix.nonzero(as_tuple=False).squeeze(-1)
         if ids.numel() == 0:
             return
@@ -837,10 +1026,29 @@ with launch_simulation(sim_cfg, args):
         u = torch.rand(k, device=dev)
         mode = torch.where(u < p_blend, 0, torch.where(u < p_blend + p_trans, 1, 2))
         sim_mix_mode[ids] = mode
-        sim_mix_fb[ids] = motion.sample_valid_horizon_frames(k, HZ, exclude_clip=motion.clip_id[f_mix_a[ids]])
+        fb_unif = motion.sample_valid_horizon_frames(k, HZ, exclude_clip=motion.clip_id[f_mix_a[ids]])
+        if args.mix_cross_height_prob > 0.0:
+            fb_cross = motion.sample_cross_height_horizon_frames(
+                k,
+                HZ,
+                source_pz=pz_curr[ids],
+                low_height=args.mix_low_height,
+                high_height=args.mix_high_height,
+                cross_prob=args.mix_cross_height_prob,
+                exclude_clip=motion.clip_id[f_mix_a[ids]],
+            )
+            sim_mix_fb[ids] = torch.where(mode == 1, fb_cross, fb_unif)
+        else:
+            sim_mix_fb[ids] = fb_unif
         sim_mix_alpha[ids] = 0.15 + 0.70 * torch.rand(k, device=dev)
-        sim_mix_t0[ids] = torch.randint(5, 25, (k,), device=dev).float()
-        sim_mix_len[ids] = torch.randint(15, 45, (k,), device=dev).float()
+        t0_k = torch.randint(5, 25, (k,), device=dev).float()
+        len_k = torch.randint(15, 45, (k,), device=dev).float()
+        if args.mix_hard_switch_prob > 0.0:
+            is_hard = (mode == 1) & (torch.rand(k, device=dev) < args.mix_hard_switch_prob)
+            t0_k = torch.where(is_hard, torch.zeros_like(t0_k), t0_k)
+            len_k = torch.where(is_hard, torch.randint(0, 10, (k,), device=dev).float(), len_k)
+        sim_mix_t0[ids] = t0_k
+        sim_mix_len[ids] = len_k
         sim_mix_zprior[ids] = sample_sphere_prior((k, args.z_dim), dev)
 
     @torch.no_grad()
@@ -857,13 +1065,17 @@ with launch_simulation(sim_cfg, args):
             z_cmd = pi.encode(g)
             if n_sim_mix > 0:
                 fresh_mix = fresh[n_sim_tr:]
-                _refresh_sim_mix_plans(fresh_mix, env.f[n_sim_tr:])
+                _refresh_sim_mix_plans(fresh_mix, env.f[n_sim_tr:], S[0][n_sim_tr:, 2])
                 ep_m = env.ep_step[n_sim_tr:].float()
                 z_a_m = z_cmd[n_sim_tr:]
                 z_b_m = pi.encode(motion.ref_goal(sim_mix_fb))
                 is_blend = sim_mix_mode == 0
                 is_prior = sim_mix_mode == 2
-                alpha_ramp = ((ep_m - sim_mix_t0) / sim_mix_len).clamp(0.0, 1.0)
+                alpha_ramp = torch.where(
+                    sim_mix_len <= 0.0,
+                    (ep_m >= sim_mix_t0).float(),
+                    ((ep_m - sim_mix_t0) / sim_mix_len.clamp(min=1.0)).clamp(0.0, 1.0),
+                )
                 alpha_m = torch.where(is_blend, sim_mix_alpha, alpha_ramp)
                 z_tgt_m = torch.where(is_prior[:, None], sim_mix_zprior, z_b_m)
                 z_mix_m = sphere_slerp(z_a_m, z_tgt_m, alpha_m)
@@ -911,11 +1123,13 @@ with launch_simulation(sim_cfg, args):
     log_path = os.path.join(args.log_dir, "train_log.csv")
     log_extra_cols = True
     log_mix_cols = _log_mix_cols
+    log_imp_cols = _use_impact_reg and _use_mix
     if start_it > 0 and os.path.exists(log_path) and os.path.getsize(log_path) > 0:
         with open(log_path) as _lf:
             _hdr = _lf.readline().strip().split(",")
         log_extra_cols = "z_unif" in _hdr
         log_mix_cols = "amp_loss" in _hdr
+        log_imp_cols = "mix_imp_pen" in _hdr
     log_f = open(log_path, "a")
     if start_it == 0 or os.path.getsize(log_path) == 0:
         hdr = (
@@ -924,18 +1138,20 @@ with launch_simulation(sim_cfg, args):
         )
         if log_mix_cols:
             hdr += ",amp_loss,amp_d_real,amp_d_fake,amp_gp,mix_amp_r,mix_sem_r,mix_surv,sim_mix_len,sim_mix_term"
+        if log_imp_cols:
+            hdr += ",mix_imp_pen"
         log_f.write(hdr + "\n")
     t_start = time.time() - wall_offset
     t_log = time.time()
     step_acc = 0.0
     agg = {
         "wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "zu": [], "zn": [],
-        "amp_l": [], "amp_dr": [], "amp_df": [], "amp_gp": [], "mx_amp": [], "mx_sem": [], "mx_surv": [],
+        "amp_l": [], "amp_dr": [], "amp_df": [], "amp_gp": [], "mx_amp": [], "mx_sem": [], "mx_surv": [], "mx_imp": [],
     }
     for it in range(start_it, args.iterations):
         lr = lr_at(it)
         lr_scale = lr / max(args.lr, 1e-12)
-        for o in (*opt_wm, *opt_pi, *opt_v, *opt_mix_v):
+        for o in (*opt_wm, *opt_pi, *opt_v, *opt_mix_v, *opt_trans_v):
             for gparam in o.param_groups:
                 gparam["lr"] = lr
         for o in opt_amp:
@@ -957,13 +1173,13 @@ with launch_simulation(sim_cfg, args):
         agg["wm"].append(l), agg["wm8"].append(e8)
         imag_fake_trans = None
         if it >= args.wm_only_iters:
-            pl, vl, ir, gn, surv, zu, zn, mx_amp, mx_sem, mx_surv, imag_fake_trans = policy_update(it)
+            pl, vl, ir, gn, surv, zu, zn, mx_amp, mx_sem, mx_surv, mx_imp, imag_fake_trans = policy_update(it)
             if prof:
                 torch.cuda.synchronize(); tp3 = time.time()
                 print(f"[prof] collect {1e3*(tp1-tp0):.0f} ms ({n} steps) | wm {1e3*(tp2-tp1):.0f} ms | policy+critic {1e3*(tp3-tp2):.0f} ms", flush=True)
             agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
             agg["zu"].append(zu), agg["zn"].append(zn)
-            agg["mx_amp"].append(mx_amp), agg["mx_sem"].append(mx_sem), agg["mx_surv"].append(mx_surv)
+            agg["mx_amp"].append(mx_amp), agg["mx_sem"].append(mx_sem), agg["mx_surv"].append(mx_surv), agg["mx_imp"].append(mx_imp)
         if _use_amp:
             al, adr, adf, agp = amp_update(imag_fake_trans)
             agg["amp_l"].append(al), agg["amp_dr"].append(adr), agg["amp_df"].append(adf), agg["amp_gp"].append(agp)
@@ -991,6 +1207,9 @@ with launch_simulation(sim_cfg, args):
                 )
                 if n_sim_mix > 0:
                     mix_msg += f" sim_mix {mean(stats['mix_ep_len']):.0f}/{mix_term_frac:.2f}"
+            if log_imp_cols:
+                row.append(mean(agg["mx_imp"]))
+                mix_msg += f" imp {mean(agg['mx_imp']):.3f}"
             log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row) + "\n")
             log_f.flush()
             extra_msg = f" | z_unif {mean(agg['zu']):.3f} z_cos {mean(agg['zn']):.4f}" if args.latent_mode == "sphere" else ""
@@ -1011,6 +1230,9 @@ with launch_simulation(sim_cfg, args):
             if mix_critic is not None:
                 ck["mix_critic"] = mix_critic.state_dict()
                 ck["opt_mix_v"] = [o.state_dict() for o in opt_mix_v]
+            if trans_critic is not None:
+                ck["trans_critic"] = trans_critic.state_dict()
+                ck["opt_trans_v"] = [o.state_dict() for o in opt_trans_v]
             last = os.path.join(args.log_dir, "last.pt")
             torch.save(ck, last + ".tmp")
             os.replace(last + ".tmp", last)

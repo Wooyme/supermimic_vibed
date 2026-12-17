@@ -1603,12 +1603,30 @@ def _run_interp_batch(
     record_limit: int = 0,
 ) -> dict[str, Any]:
     """Execute ``M`` closed-loop rollouts of length ``T`` driven by precomputed ``z_seq (T, M, D)``."""
-    from supermimic.mdp import MAX_STEP_REWARD, NUM_J, amp_transition_features
+    from supermimic.mdp import FOOT_BODY_NAMES, MAX_STEP_REWARD, NUM_J, amp_transition_features
+    from supermimic.motion import CONTROL_DT
+    from supermimic.robot import TRACKED_BODIES, robot_total_mass_kg
     from supermimic.rotations import mat_to_quat
 
     T, M, _ = z_seq.shape
     dev = z_seq.device
     cap = env.N
+    robot_name = getattr(mdp.kin, "robot_name", "g1")
+    bw_n = float(robot_total_mass_kg(robot_name)) * 9.81
+    tracked_foot_mask = torch.tensor([n in FOOT_BODY_NAMES for n in TRACKED_BODIES], dtype=torch.bool, device=dev)
+    tracked_nonfoot_mask = ~tracked_foot_mask
+    cf_body_names = env.contact_body_names() if hasattr(env, "contact_body_names") else []
+    has_cf = bool(cf_body_names) and (hasattr(env, "contact_forces_w") and env.contact_forces_w() is not None)
+    if has_cf:
+        cf_foot_mask = torch.tensor(
+            [any(fn in bname for fn in FOOT_BODY_NAMES) for bname in cf_body_names],
+            dtype=torch.bool,
+            device=dev,
+        )
+        cf_nonfoot_mask = ~cf_foot_mask
+    else:
+        cf_foot_mask = None
+        cf_nonfoot_mask = None
 
     surv_all = np.zeros(M, dtype=bool)
     alive_steps_all = np.zeros(M, dtype=np.float64)
@@ -1616,11 +1634,29 @@ def _run_interp_batch(
     jlim_all = np.zeros(M, dtype=np.float64)
     amp_score_all = np.full(M, np.nan, dtype=np.float64)
     mean_pz_all = np.zeros(M, dtype=np.float64)
+    tail_pz_all = np.zeros(M, dtype=np.float64)
+    tail_r22_all = np.zeros(M, dtype=np.float64)
     q_steady_all = np.zeros((M, NUM_J), dtype=np.float64)
     d_to_a_all = np.full(M, np.nan, dtype=np.float64)
     d_to_b_all = np.full(M, np.nan, dtype=np.float64)
     post_b_ret_all = np.full(M, np.nan, dtype=np.float64)
     post_b_surv_all = np.full(M, np.nan, dtype=np.float64)
+
+    # Impact & contact-force diagnostics (per-rollout peaks + alive-step series for p95)
+    peak_root_az_g_all = np.zeros(M, dtype=np.float64)
+    peak_root_vz_all = np.zeros(M, dtype=np.float64)
+    peak_foot_slam_v_all = np.zeros(M, dtype=np.float64)
+    peak_nonfoot_slam_v_all = np.zeros(M, dtype=np.float64)
+    peak_foot_imp_a_all = np.zeros(M, dtype=np.float64)
+    peak_nonfoot_imp_a_all = np.zeros(M, dtype=np.float64)
+    peak_qdd_all = np.zeros(M, dtype=np.float64)
+    peak_total_grf_bw_all = np.full(M, np.nan, dtype=np.float64)
+    peak_foot_f_bw_all = np.full(M, np.nan, dtype=np.float64)
+    peak_nonfoot_f_bw_all = np.full(M, np.nan, dtype=np.float64)
+    peak_nonfoot_f_n_all = np.full(M, np.nan, dtype=np.float64)
+    step_torque_ratio_list: list[np.ndarray] = []
+    step_total_grf_bw_list: list[np.ndarray] = []
+    step_nonfoot_f_bw_list: list[np.ndarray] = []
 
     rec_root_p, rec_root_quat, rec_q, rec_f, rec_alive = [], [], [], [], []
 
@@ -1643,6 +1679,8 @@ def _run_interp_batch(
         jlim_sum = torch.zeros(n_act, device=dev)
         amp_sum = torch.zeros(n_act, device=dev)
         pz_sum = torch.zeros(n_act, device=dev)
+        tail_pz_sum = torch.zeros(n_act, device=dev)
+        tail_r22_sum = torch.zeros(n_act, device=dev)
         q_tail_sum = torch.zeros(n_act, NUM_J, device=dev)
         q_tail_cnt = torch.zeros(n_act, device=dev)
         da_sum = torch.zeros(n_act, device=dev)
@@ -1650,10 +1688,21 @@ def _run_interp_batch(
         post_ret = torch.zeros(n_act, device=dev)
         post_steps = torch.zeros(n_act, device=dev)
         post_alive_b = torch.ones(n_act, dtype=torch.bool, device=dev)
+        peak_root_az_g = torch.zeros(n_act, device=dev)
+        peak_root_vz = torch.zeros(n_act, device=dev)
+        peak_foot_slam_v = torch.zeros(n_act, device=dev)
+        peak_nonfoot_slam_v = torch.zeros(n_act, device=dev)
+        peak_foot_imp_a = torch.zeros(n_act, device=dev)
+        peak_nonfoot_imp_a = torch.zeros(n_act, device=dev)
+        peak_qdd = torch.zeros(n_act, device=dev)
+        peak_total_grf_bw = torch.zeros(n_act, device=dev)
+        peak_foot_f_bw = torch.zeros(n_act, device=dev)
+        peak_nonfoot_f_bw = torch.zeros(n_act, device=dev)
+        peak_nonfoot_f_n = torch.zeros(n_act, device=dev)
 
         hist = None
         S_prev = None
-        bp_prev = None
+        tb_prev = None
         tail_start = max(0, T - min(50, T // 2))
         do_rec = record_limit > 0 and c0 == 0
         rec_n = min(record_limit, n_act) if do_rec else 0
@@ -1678,9 +1727,9 @@ def _run_interp_batch(
                 rec_f.append(f_rec)
                 rec_alive.append(alive[:rec_n].cpu())
 
-            if amp_disc is not None:
-                S_prev = tuple(x[:n_act] for x in S_full)
-                bp_prev = _sim_tracked_bodies(env, tracked_ids, n_act)[0]
+            S_prev = tuple(x[:n_act] for x in S_full)
+            tb_prev = _sim_tracked_bodies(env, tracked_ids, n_act)
+            xi_prev = env.xi[:n_act]
 
             env.step(a_full)
             env.f = torch.minimum(env.f, motion.clip_end[motion.clip_id[env.f]] - 1)
@@ -1698,12 +1747,55 @@ def _run_interp_batch(
             jlim_sum += alive_f * (torch.relu(q_act - mdp.soft_hi) + torch.relu(mdp.soft_lo - q_act)).sum(-1)
             pz_sum += alive_f * S1[0][..., 2]
 
-            if amp_disc is not None and S_prev is not None and bp_prev is not None:
-                x_tr = amp_transition_features(S_prev, bp_prev, S1, tb1[0], heading_mode=heading_mode)
+            # Kinematic & actuator impact metrics (skip t == 0 reset impulse artifact)
+            if t >= 1:
+                root_az_g = ((S1[2][..., 2] - S_prev[2][..., 2]) / (CONTROL_DT * 9.81)).clamp(min=0.0)
+                root_vz = S1[2][..., 2].abs()
+                z_min_b = torch.minimum(tb_prev[0][..., 2], tb1[0][..., 2])
+                near_g = z_min_b < 0.14
+                slam_v = (-tb_prev[2][..., 2]).clamp(min=0.0) * near_g.float()
+                imp_a = ((tb1[2][..., 2] - tb_prev[2][..., 2]) / CONTROL_DT).clamp(min=0.0) * near_g.float()
+                foot_sv = slam_v[:, tracked_foot_mask].amax(dim=-1)
+                nonfoot_sv = slam_v[:, tracked_nonfoot_mask].amax(dim=-1)
+                foot_ia = imp_a[:, tracked_foot_mask].amax(dim=-1)
+                nonfoot_ia = imp_a[:, tracked_nonfoot_mask].amax(dim=-1)
+                qdd_max = ((S1[5][..., :NUM_J] - S_prev[5][..., :NUM_J]) / CONTROL_DT).abs().amax(dim=-1)
+                peak_root_az_g = torch.maximum(peak_root_az_g, root_az_g * alive_f)
+                peak_root_vz = torch.maximum(peak_root_vz, root_vz * alive_f)
+                peak_foot_slam_v = torch.maximum(peak_foot_slam_v, foot_sv * alive_f)
+                peak_nonfoot_slam_v = torch.maximum(peak_nonfoot_slam_v, nonfoot_sv * alive_f)
+                peak_foot_imp_a = torch.maximum(peak_foot_imp_a, foot_ia * alive_f)
+                peak_nonfoot_imp_a = torch.maximum(peak_nonfoot_imp_a, nonfoot_ia * alive_f)
+                peak_qdd = torch.maximum(peak_qdd, qdd_max * alive_f)
+                if hasattr(mdp, "kp") and hasattr(mdp, "effort_limit"):
+                    q_tgt = mdp.default_q + xi_prev[:, 1:30] + mdp.action_scale * a_act
+                    tau_cmd = mdp.kp * (q_tgt - S_prev[4][..., :NUM_J]) - mdp.kd * S_prev[5][..., :NUM_J]
+                    tau_ratio = (tau_cmd.abs() / mdp.effort_limit).amax(dim=-1)
+                    if alive.any():
+                        step_torque_ratio_list.append(tau_ratio[alive].cpu().numpy())
+                if has_cf:
+                    cf = env.contact_forces_w()[:n_act]
+                    cf_norm = torch.linalg.norm(cf, dim=-1)
+                    tot_grf_bw = cf[..., 2].clamp(min=0.0).sum(dim=-1) / bw_n
+                    foot_f_bw = cf_norm[:, cf_foot_mask].amax(dim=-1) / bw_n if cf_foot_mask.any() else torch.zeros_like(tot_grf_bw)
+                    nonfoot_f_n = cf_norm[:, cf_nonfoot_mask].amax(dim=-1) if cf_nonfoot_mask.any() else torch.zeros_like(tot_grf_bw)
+                    nonfoot_f_bw = nonfoot_f_n / bw_n
+                    peak_total_grf_bw = torch.maximum(peak_total_grf_bw, tot_grf_bw * alive_f)
+                    peak_foot_f_bw = torch.maximum(peak_foot_f_bw, foot_f_bw * alive_f)
+                    peak_nonfoot_f_bw = torch.maximum(peak_nonfoot_f_bw, nonfoot_f_bw * alive_f)
+                    peak_nonfoot_f_n = torch.maximum(peak_nonfoot_f_n, nonfoot_f_n * alive_f)
+                    if alive.any():
+                        step_total_grf_bw_list.append(tot_grf_bw[alive].cpu().numpy())
+                        step_nonfoot_f_bw_list.append(nonfoot_f_bw[alive].cpu().numpy())
+
+            if amp_disc is not None and S_prev is not None and tb_prev is not None:
+                x_tr = amp_transition_features(S_prev, tb_prev[0], S1, tb1[0], heading_mode=heading_mode)
                 amp_sum += alive_f * amp_disc.style_reward(x_tr)
 
             if t >= tail_start:
                 q_tail_sum += alive_f[:, None] * q_act
+                tail_pz_sum += alive_f * S1[0][..., 2]
+                tail_r22_sum += alive_f * S1[1][..., 2, 2]
                 q_tail_cnt += alive_f
                 if eval_f_a is not None:
                     da_sum += alive_f * torch.linalg.norm(q_act - motion.q[eval_f_a[t, c0:c1]], dim=-1)
@@ -1730,6 +1822,8 @@ def _run_interp_batch(
             amp_score_all[c0:c1] = (amp_sum / denom).cpu().numpy()
         t_denom = q_tail_cnt.clamp(min=1.0)
         q_steady_all[c0:c1] = (q_tail_sum / t_denom[:, None]).cpu().numpy()
+        tail_pz_all[c0:c1] = (tail_pz_sum / t_denom).cpu().numpy()
+        tail_r22_all[c0:c1] = (tail_r22_sum / t_denom).cpu().numpy()
         if eval_f_a is not None:
             d_to_a_all[c0:c1] = (da_sum / t_denom).cpu().numpy()
         if eval_f_b is not None:
@@ -1738,6 +1832,42 @@ def _run_interp_batch(
             n_post = max(1, T - post_b_start)
             post_b_ret_all[c0:c1] = (post_ret / (float(n_post) * MAX_STEP_REWARD)).cpu().numpy()
             post_b_surv_all[c0:c1] = post_alive_b.float().cpu().numpy()
+        peak_root_az_g_all[c0:c1] = peak_root_az_g.cpu().numpy()
+        peak_root_vz_all[c0:c1] = peak_root_vz.cpu().numpy()
+        peak_foot_slam_v_all[c0:c1] = peak_foot_slam_v.cpu().numpy()
+        peak_nonfoot_slam_v_all[c0:c1] = peak_nonfoot_slam_v.cpu().numpy()
+        peak_foot_imp_a_all[c0:c1] = peak_foot_imp_a.cpu().numpy()
+        peak_nonfoot_imp_a_all[c0:c1] = peak_nonfoot_imp_a.cpu().numpy()
+        peak_qdd_all[c0:c1] = peak_qdd.cpu().numpy()
+        if has_cf:
+            peak_total_grf_bw_all[c0:c1] = peak_total_grf_bw.cpu().numpy()
+            peak_foot_f_bw_all[c0:c1] = peak_foot_f_bw.cpu().numpy()
+            peak_nonfoot_f_bw_all[c0:c1] = peak_nonfoot_f_bw.cpu().numpy()
+            peak_nonfoot_f_n_all[c0:c1] = peak_nonfoot_f_n.cpu().numpy()
+
+    impact_summary: dict[str, float] = {
+        "mean_peak_root_az_g": round(float(np.mean(peak_root_az_g_all)), 3),
+        "p90_peak_root_az_g": round(float(np.percentile(peak_root_az_g_all, 90)), 3),
+        "mean_peak_root_vz_mps": round(float(np.mean(peak_root_vz_all)), 3),
+        "mean_peak_nonfoot_slam_vel_mps": round(float(np.mean(peak_nonfoot_slam_v_all)), 3),
+        "mean_peak_nonfoot_impact_acc": round(float(np.mean(peak_nonfoot_imp_a_all)), 2),
+        "mean_peak_foot_slam_vel_mps": round(float(np.mean(peak_foot_slam_v_all)), 3),
+        "mean_peak_foot_impact_acc": round(float(np.mean(peak_foot_imp_a_all)), 2),
+        "mean_peak_qdd_radps2": round(float(np.mean(peak_qdd_all)), 1),
+    }
+    if step_torque_ratio_list:
+        tr_cat = np.concatenate(step_torque_ratio_list)
+        impact_summary["p95_torque_ratio"] = round(float(np.percentile(tr_cat, 95)), 3)
+    if has_cf:
+        impact_summary["mean_peak_total_grf_bw"] = round(float(np.nanmean(peak_total_grf_bw_all)), 3)
+        impact_summary["p90_peak_total_grf_bw"] = round(float(np.nanpercentile(peak_total_grf_bw_all, 90)), 3)
+        impact_summary["mean_peak_foot_force_bw"] = round(float(np.nanmean(peak_foot_f_bw_all)), 3)
+        impact_summary["mean_peak_nonfoot_force_bw"] = round(float(np.nanmean(peak_nonfoot_f_bw_all)), 3)
+        impact_summary["mean_peak_nonfoot_force_n"] = round(float(np.nanmean(peak_nonfoot_f_n_all)), 1)
+        if step_total_grf_bw_list:
+            impact_summary["p95_total_grf_bw"] = round(float(np.percentile(np.concatenate(step_total_grf_bw_list), 95)), 3)
+        if step_nonfoot_f_bw_list:
+            impact_summary["p95_nonfoot_force_bw"] = round(float(np.percentile(np.concatenate(step_nonfoot_f_bw_list), 95)), 3)
 
     res: dict[str, Any] = {
         "survival_rate": float(surv_all.mean()),
@@ -1745,6 +1875,9 @@ def _run_interp_batch(
         "mean_action_rate": float(act_rate_all.mean()),
         "mean_joint_limit": float(jlim_all.mean()),
         "mean_root_height_m": float(mean_pz_all.mean()),
+        "impact": impact_summary,
+        "tail_pz": tail_pz_all,
+        "tail_r22": tail_r22_all,
         "q_steady": q_steady_all,
         "surv_mask": surv_all,
         "d_to_a": d_to_a_all,
@@ -1846,6 +1979,7 @@ def run_interp_probe_suite(
                 "mean_joint_limit": round(out["mean_joint_limit"], 5),
                 "mean_d_to_a": round(float(np.nanmean(out["d_to_a"])), 4),
                 "mean_d_to_b": round(float(np.nanmean(out["d_to_b"])), 4),
+                "impact": out["impact"],
             }
             if "mean_amp_score" in out:
                 row["mean_amp_score"] = round(out["mean_amp_score"], 4)
@@ -1889,6 +2023,7 @@ def run_interp_probe_suite(
                 "post_b_hi_return": round(float(np.nanmean(out["post_b_ret"])), 4),
                 "post_b_track_survival": round(float(np.nanmean(out["post_b_surv"])), 4),
                 "mean_action_rate": round(out["mean_action_rate"], 4),
+                "impact": out["impact"],
             }
             if "mean_amp_score" in out:
                 entry["mean_amp_score"] = round(out["mean_amp_score"], 4)
@@ -1897,6 +2032,90 @@ def run_interp_probe_suite(
                 for k in range(rec_n):
                     lbl = f"E2_trans{ramp_steps}_h4_{pairs[k]['name_a']}_to_{pairs[k]['name_b']}"
                     rec_clips.append((lbl, {kk: vv[:, k] for kk, vv in out["recorded"].items()}))
+
+    # ---- E2b: Cross-Height Low-to-High Transitions (kneel/low -> walk/upright) ----
+    low_to_high: dict[str, Any] = {}
+    root_pz_np = motion.root_p[:, 2].cpu().numpy()
+    lh_rng = np.random.default_rng(seed + 4242)
+    lh_pre, lh_post = 25, 125
+    lh_min_len = lh_pre + 20 + lh_post
+    # Candidate low-posture frames (prefer kneel clips when present) and high-posture frames (prefer walk clips)
+    low_frames_pref, low_frames_any = [], []
+    high_frames_pref, high_frames_any = [], []
+    for ci, cname in enumerate(motion.names):
+        cs = int(clip_start_np[ci])
+        cl = int(clip_len_np[ci])
+        max_f = cs + cl - 1 - lh_min_len
+        if max_f < cs:
+            continue
+        pzs = root_pz_np[cs : max_f + 1]
+        low_idx = np.flatnonzero(pzs < 0.48)
+        high_idx = np.flatnonzero(pzs > 0.68)
+        cname_l = cname.lower()
+        if low_idx.size > 0:
+            pick = cs + int(low_idx[int(lh_rng.integers(0, low_idx.size))])
+            low_frames_any.append((ci, pick))
+            if "kneel" in cname_l:
+                low_frames_pref.append((ci, pick))
+        if high_idx.size > 0:
+            pick = cs + int(high_idx[int(lh_rng.integers(0, high_idx.size))])
+            high_frames_any.append((ci, pick))
+            if parse_action_family(cname) == "walk":
+                high_frames_pref.append((ci, pick))
+    low_pool = low_frames_pref if len(low_frames_pref) >= 4 else low_frames_any
+    high_pool = high_frames_pref if len(high_frames_pref) >= 2 else high_frames_any
+    if low_pool and high_pool:
+        n_lh = min(num_pairs, max(len(low_pool), 1))
+        lh_a_idx = [low_pool[int(lh_rng.integers(0, len(low_pool)))] for _ in range(n_lh)]
+        lh_b_idx = [high_pool[int(lh_rng.integers(0, len(high_pool)))] for _ in range(n_lh)]
+        f_lha = torch.tensor([x[1] for x in lh_a_idx], dtype=torch.long, device=dev)
+        f_lhb = torch.tensor([x[1] for x in lh_b_idx], dtype=torch.long, device=dev)
+        end_lha = motion.clip_end[motion.clip_id[f_lha]]
+        end_lhb = motion.clip_end[motion.clip_id[f_lhb]]
+        start_pz_mean = float(motion.root_p[f_lha, 2].mean().item())
+        target_pz_mean = float(motion.root_p[f_lhb, 2].mean().item())
+        for ramp_steps in (0, 20):
+            T_lh = lh_pre + ramp_steps + lh_post
+            ts_lh = torch.arange(T_lh, device=dev).unsqueeze(1)
+            fa_lh = torch.minimum(f_lha.unsqueeze(0) + ts_lh, end_lha.unsqueeze(0))
+            fb_lh = torch.minimum(f_lhb.unsqueeze(0) + ts_lh, end_lhb.unsqueeze(0))
+            if ramp_steps <= 0:
+                alpha_lh = (ts_lh >= lh_pre).float()
+            else:
+                alpha_lh = ((ts_lh.float() - float(lh_pre)) / float(ramp_steps)).clamp(0.0, 1.0)
+            z_lh = _apply_zoh_seq(_interp_z(z_ref[fa_lh], z_ref[fb_lh], alpha_lh), 4)
+            rec_n = min(4, n_lh) if (record_path and ramp_steps == 0) else 0
+            out_lh = _run_interp_batch(
+                env, pi, motion, mdp, tracked_ids, f_lha, z_lh,
+                hist_len=hist_len, heading_mode=heading_mode, min_height=min_height,
+                amp_disc=amp_disc, eval_f_a=fa_lh, eval_f_b=fb_lh,
+                post_b_start=lh_pre + ramp_steps + 75, record_limit=rec_n,
+            )
+            reached = out_lh["surv_mask"] & (out_lh["tail_pz"] >= 0.62) & (out_lh["tail_r22"] >= 0.70)
+            final_pz = float(np.nanmean(out_lh["tail_pz"]))
+            key = "hard_switch_hold4" if ramp_steps == 0 else f"ramp{ramp_steps}_hold4"
+            low_to_high[key] = {
+                "num_pairs": int(n_lh),
+                "ramp_s": round(ramp_steps * 0.02, 2),
+                "hold": 4,
+                "survival_rate": round(out_lh["survival_rate"], 4),
+                "start_pz_m": round(start_pz_mean, 4),
+                "target_pz_m": round(target_pz_mean, 4),
+                "final_pz_m": round(final_pz, 4),
+                "height_gain_m": round(final_pz - start_pz_mean, 4),
+                "reached_upright_rate": round(float(reached.mean()), 4),
+                "post_b_hi_return": round(float(np.nanmean(out_lh["post_b_ret"])), 4),
+                "post_b_track_survival": round(float(np.nanmean(out_lh["post_b_surv"])), 4),
+                "mean_action_rate": round(out_lh["mean_action_rate"], 4),
+                "impact": out_lh["impact"],
+            }
+            if "mean_amp_score" in out_lh:
+                low_to_high[key]["mean_amp_score"] = round(out_lh["mean_amp_score"], 4)
+            if "recorded" in out_lh:
+                for k in range(rec_n):
+                    na = motion.names[lh_a_idx[k][0]]
+                    nb = motion.names[lh_b_idx[k][0]]
+                    rec_clips.append((f"E2b_low2high_hard_h4_{na}_to_{nb}", {kk: vv[:, k] for kk, vv in out_lh["recorded"].items()}))
 
     # ---- E3: Sphere Prior Random Sampling ----
     g_prior = torch.Generator(device=dev).manual_seed(seed + 1337)
@@ -1948,6 +2167,7 @@ def run_interp_probe_suite(
             "mean_alive_steps": round(out_p_const["mean_alive_steps"], 2),
             "posture_diversity_q_std": round(q_std_const, 4),
             "mean_action_rate": round(out_p_const["mean_action_rate"], 4),
+            "impact": out_p_const["impact"],
             **({"mean_amp_score": round(out_p_const["mean_amp_score"], 4)} if "mean_amp_score" in out_p_const else {}),
         },
         "switching_1s_hold4": {
@@ -1955,6 +2175,7 @@ def run_interp_probe_suite(
             "mean_alive_steps": round(out_p_switch["mean_alive_steps"], 2),
             "posture_diversity_q_std": round(q_std_switch, 4),
             "mean_action_rate": round(out_p_switch["mean_action_rate"], 4),
+            "impact": out_p_switch["impact"],
             **({"mean_amp_score": round(out_p_switch["mean_amp_score"], 4)} if "mean_amp_score" in out_p_switch else {}),
         },
     }
@@ -2002,6 +2223,7 @@ def run_interp_probe_suite(
         },
         "slerp_sweep": slerp_sweep,
         "slerp_transition": transitions,
+        **({"low_to_high_transition": low_to_high} if low_to_high else {}),
         "prior_random": prior_res,
         "elapsed_s": round(time.time() - t0, 3),
     }
@@ -2111,6 +2333,32 @@ def format_stdout_summary(report: dict[str, Any]) -> str:
             f"   E2 Transition A->B (12.5Hz): 0.4s surv={100.0 * tr20['survival_rate']:.1f}% postB_ret={tr20['post_b_hi_return']:.3f} | "
             f"0.8s surv={100.0 * tr40['survival_rate']:.1f}% postB_ret={tr40['post_b_hi_return']:.3f}"
         )
+        if "low_to_high_transition" in ip:
+            l2h = ip["low_to_high_transition"]
+            lh0 = l2h.get("hard_switch_hold4")
+            lh20 = l2h.get("ramp20_hold4")
+            if lh0 and lh20:
+                lines.append(
+                    f"   E2b Low->High (12.5Hz): hard upright={100.0 * lh0['reached_upright_rate']:.1f}% "
+                    f"(pz {lh0['start_pz_m']:.2f}->{lh0['final_pz_m']:.2f}m, postB={lh0['post_b_hi_return']:.3f}) | "
+                    f"0.4s upright={100.0 * lh20['reached_upright_rate']:.1f}% "
+                    f"(pz {lh20['start_pz_m']:.2f}->{lh20['final_pz_m']:.2f}m, postB={lh20['post_b_hi_return']:.3f})"
+                )
+                imp0 = lh0.get("impact")
+                if imp0:
+                    cf_part = ""
+                    if "mean_peak_total_grf_bw" in imp0:
+                        cf_part = (
+                            f"GRF={imp0['mean_peak_total_grf_bw']:.2f}BW "
+                            f"nonfootF={imp0['mean_peak_nonfoot_force_bw']:.2f}BW({imp0['mean_peak_nonfoot_force_n']:.0f}N) "
+                            f"footF={imp0['mean_peak_foot_force_bw']:.2f}BW | "
+                        )
+                    lines.append(
+                        f"   E2b Impact (hard): {cf_part}"
+                        f"az={imp0['mean_peak_root_az_g']:.2f}g vz={imp0['mean_peak_root_vz_mps']:.2f}m/s | "
+                        f"nonfoot slam={imp0['mean_peak_nonfoot_slam_vel_mps']:.2f}m/s/{imp0['mean_peak_nonfoot_impact_acc']:.0f}m/s² | "
+                        f"foot slam={imp0['mean_peak_foot_slam_vel_mps']:.2f}m/s/{imp0['mean_peak_foot_impact_acc']:.0f}m/s²"
+                    )
         lines.append(
             f"   E3 Sphere Prior (12.5Hz): const surv={100.0 * pr_c['survival_rate']:.1f}% q_std={pr_c['posture_diversity_q_std']:.3f} | "
             f"switch1s surv={100.0 * pr_s['survival_rate']:.1f}% q_std={pr_s['posture_diversity_q_std']:.3f}"
@@ -2318,7 +2566,11 @@ def main(argv: list[str] | None = None) -> None:
 
         sim_cfg = make_sim(dev, args)
         with launch_simulation(sim_cfg, args):
-            env = TrackingSim(sim_cfg, num_envs, motion, _NoOpRewardMDP(mdp_native), eval_mode=True)
+            sim_kw = _filter_kwargs(
+                TrackingSim.__init__,
+                {"eval_mode": True, "enable_contact_sensor": ("interp" in suites)},
+            )
+            env = TrackingSim(sim_cfg, num_envs, motion, _NoOpRewardMDP(mdp_native), **sim_kw)
             tracked_ids = torch.tensor(
                 [env.robot.body_names.index(b) for b in TRACKED_BODIES],
                 device=dev,
